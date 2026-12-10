@@ -297,13 +297,15 @@ class SdkRequestAccountingTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.posts: list[dict] = []
+        self.urls: list[str] = []
         self.replies: list = []
         self.tmp = tempfile.TemporaryDirectory()
         self.audio = Path(self.tmp.name) / "a.mp3"
         self.audio.write_bytes(b"\0")
-        posts, replies = self.posts, self.replies
+        posts, urls, replies = self.posts, self.urls, self.replies
 
         def fake_send(client, request, **_kwargs):
+            urls.append(str(request.url))
             posts.append(json.loads(request.content.decode() or "{}"))
             reply = replies.pop(0)
             if isinstance(reply, int):
@@ -348,6 +350,14 @@ class SdkRequestAccountingTests(unittest.TestCase):
         self.assertEqual(len(self.posts), 2)
         self.assertEqual(extra, [1])
         self.assertEqual([w["text"] for w in transcribe.parse_raw(raw)["words"]], ["a", "b"])
+
+    def test_request_goes_to_the_path_that_serves_the_model(self) -> None:
+        # SDK 3.x 기본값 `/v1` 에는 gemini-3.5-transcribe 가 없어 404 가 났다
+        # (2026-12-10 실호출). 가짜 200 응답은 이 차이를 숨기므로 경로를 못박는다.
+        self.replies.append(self.hop("h", "completed", ["a"]))
+        transcribe.request_raw(str(self.audio), None, api_key="k")
+        self.assertEqual(len(self.urls), 1)
+        self.assertTrue(self.urls[0].endswith("/v1beta/interactions"), self.urls[0])
 
     def test_single_request_reports_no_extra(self) -> None:
         self.replies.append(self.hop("h", "completed", ["a"]))

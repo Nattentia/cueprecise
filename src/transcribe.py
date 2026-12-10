@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 MODEL = "gemini-3.5-transcribe"
+API_VERSION = "v1beta"
+"""전사 모델이 있는 API 경로. SDK 기본값(3.x 는 `v1`)에 맡기면 404 가 난다."""
 
 # Gemini 는 긴 오디오에서 드물게 단어 하나의 offset 을 손상시킨다 (관측 사례:
 # end_offset 1120.3 -> 120.3, 앞자리 누락). 단어 5,000개 중 1건 때문에 청크
@@ -299,9 +301,15 @@ def request_raw(audio: str, langs: str | None, *,
     # (요청 하나가 서버에서는 5번이 된다). 그러면 로컬 장부가 실제 요청 수보다
     # 적게 센다. 재시도를 끄고, 실패는 지금처럼 청크 실패로 올려 재실행으로
     # 이어 간다. 재실행은 장부에 다시 1회로 남는다.
+    #
+    # google-genai 3.x 는 Interactions 를 기본으로 `/v1` 에 보내는데, 그
+    # 경로에는 `gemini-3.5-transcribe` 가 없어 404 가 난다 (2026-12-10 실호출:
+    # "Model ... not found. If this model or capability is only available in
+    # v1beta, set the API version to 'v1beta'"). 2.x 는 `/v1beta` 를 썼다.
     client = genai.Client(
         api_key=provider_key,
         http_options=genai_types.HttpOptions(
+            api_version=API_VERSION,
             retry_options=genai_types.HttpRetryOptions(attempts=1)),
     )
     uploaded = client.files.upload(file=audio)
