@@ -351,7 +351,9 @@ TOOLS: list[dict[str, Any]] = [
                        "stages 를 주면 일부 단계만 재실행한다. 전사를 했으면 결과의 "
                        "usage 에 오늘의 Gemini 요청 사용량(로컬 추정)이 실린다. "
                        "usage.warning 이 있을 때만 그 내용을 사용자에게 알리고, "
-                       "없으면 사용량을 언급하지 않아도 된다.",
+                       "없으면 사용량을 언급하지 않아도 된다. coverage.warning 이 "
+                       "있으면 전사에서 빠진 구간이 있다는 뜻이니 사용자에게 알리고, "
+                       "그 시간대를 근거로 답할 때 밝힌다.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -376,8 +378,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cueprecise_status",
         "description": "작업 상태, 청크 진행도, 산출물 존재 여부, "
-                       "로컬 Gemini 사용량 추정을 조회한다. usage.warning 이 있으면 "
-                       "사용자에게 알린다.",
+                       "로컬 Gemini 사용량 추정, 전사 누락 점검(coverage)을 조회한다. "
+                       "usage.warning 이나 coverage.warning 이 있으면 사용자에게 알린다.",
         "inputSchema": {
             "type": "object",
             "properties": {"video_id": {"type": "string"}},
