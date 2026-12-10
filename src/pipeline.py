@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import audio
 import chapters
+import completeness
 import context
 import fetch_youtube
 import locking
@@ -1237,7 +1238,25 @@ def stage_assemble(bundle: Path, job: dict[str, Any]) -> dict[str, Any]:
     removed = payload.get("speaker_mapping", {}).get("duplicates_removed", 0)
     _log("  transcript %d단어, 화자 미확정 %d단어, overlap 중복 제거 %d"
          % (len(payload["words"]), unresolved, removed))
+    stage_completeness(bundle, chunks, payload)
     return payload
+
+
+def stage_completeness(bundle: Path, chunks: list[dict[str, Any]],
+                       payload: dict[str, Any]) -> dict[str, Any]:
+    """전사가 조용히 빠진 곳을 자막·청크 겹침으로 찾는다. Gemini 호출 없음.
+
+    Gemini 는 `completed` 로 답하면서 청크의 앞이나 끝을 빠뜨린다. 판정과 근거는
+    derived/coverage.json 에 남고, 경고는 에이전트에게 전달된다 (CONTRACT 17절).
+    """
+    cues, _language = _captions_evidence(bundle)
+    result = completeness.check(chunks, payload["words"], cues or [],
+                                video_id=payload.get("video_id"))
+    _write_json(bundle / "derived" / "coverage.json", result)
+    suspects = sum(1 for item in result["boundaries"] if item["suspect"])
+    _log("  누락 점검: 구멍 %d곳, 청크 경계 의심 %d곳 (자막 %s)"
+         % (len(result["holes"]), suspects, result["captions"]))
+    return result
 
 
 def stage_merge(bundle: Path) -> dict[str, Any]:
@@ -1455,6 +1474,9 @@ def run(url: str, *, bundle_root: Path = Path("data"),
                 job = job if job is not None else _load_job(bundle)
                 payload = stage_assemble(bundle, job)
                 summary["stages"][stage] = {"words": len(payload["words"])}
+                coverage_path = bundle / "derived" / "coverage.json"
+                if coverage_path.exists():
+                    summary["coverage"] = completeness.summary(_read_json(coverage_path))
             elif stage == "merge":
                 merged = stage_merge(bundle)
                 summary["stages"][stage] = {
@@ -1568,6 +1590,12 @@ def status(bundle: Path, *, ledger: Path | None = None, api_key: str | None = No
     # 실패로 오인하지 않도록 이름을 함께 준다.
     info["optional_artifacts"] = [name for stage in OPTIONAL_STAGES
                                   for name in STAGE_ARTIFACTS.get(stage, ())]
+    coverage_path = bundle / "derived" / "coverage.json"
+    if coverage_path.exists():
+        try:
+            info["coverage"] = completeness.summary(_read_json(coverage_path))
+        except (OSError, json.JSONDecodeError):
+            info["coverage"] = {"error": "derived/coverage.json 을 읽지 못했다"}
     if ledger is not None and api_key:
         info["usage"] = usage.summary(ledger, api_key, daily_limit=daily_limit)
     return info
