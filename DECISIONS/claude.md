@@ -2723,3 +2723,24 @@ capability is only available in v1beta, set the API version to 'v1beta'`. 그대
 청크 길이별 잘림 비율은 25분 이상 0/9 로, 긴 청크에 몰리지 않았다. 청크를 25분으로
 줄일 근거는 없다. 남은 위험은 마지막 청크의 끝이고, 자막 없는 영상에서는 지금
 판정으로 잡히지 않는다.
+
+## 2026-12-10 · 취약 의존성 4개를 한 번에 올린다 (Dependabot #108~#111 대체)
+
+**무엇:** `uv.lock` 의 certifi 2026.7.22 → 2026.11.20, pillow 12.3.0 → 13.0.0,
+pyasn1 0.6.4 → 0.6.5, urllib3 2.7.0 → 2.8.0. `ocr` 선택 의존성과
+`requirements-optional.txt` 의 Pillow 하한을 `>=13.0.0` 으로 올렸다.
+
+**왜:** 잠긴 33개 패키지를 PyPI 의 버전별 취약점 정보(OSV 기반)로 대조하니 이 4개만
+걸렸다(certifi 2, pillow 약 45, pyasn1 4, urllib3 6건, GHSA·PYSEC 중복 포함). 수정 후
+대조 결과 0건. Dependabot PR 4개는 #112 가 `uv.lock` 을 바꾼 뒤라 각자 충돌하므로, 한
+PR 로 대체한다. certifi 는 Dependabot 이 제안한 2026.10.18 보다 새 2026.11.20 으로 간다.
+
+**Pillow 13 (메이저):** Windows 가 아닌 환경의 프레임 OCR 예비 경로에서만 쓴다
+(`visual._ocr`: `Image.open` → pytesseract). Windows 번들에는 들어가지 않는다. Python
+하한 3.11 이 프로젝트와 같다. Pillow 13 으로 그린 글자를 `visual._ocr` 가 tesseract 5.3.4
+로 그대로 읽어 냈다("Self supervised learning", 신뢰도 0.96). 하한을 올린 이유는 `pip`
+사용자가 취약 버전을 받지 않게 하기 위해서다.
+
+**확인:** `.[ocr]` 포함 설치 후 전체 테스트 통과. Windows 번들과 같은 방식(`uv export` →
+`uv pip install --target --python-platform x86_64-pc-windows-msvc --only-binary :all:`)으로
+고친 버전이 설치되고 Pillow 는 빠지는 것을 확인.
