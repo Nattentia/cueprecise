@@ -348,7 +348,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cueprecise_register",
         "description": "YouTube 영상을 등록하고 분석 파이프라인을 실행한다. "
-                       "stages 를 주면 일부 단계만 재실행한다.",
+                       "stages 를 주면 일부 단계만 재실행한다. 전사를 했으면 결과의 "
+                       "usage 에 오늘의 Gemini 요청 사용량(로컬 추정)이 실린다. "
+                       "usage.warning 이 있을 때만 그 내용을 사용자에게 알리고, "
+                       "없으면 사용량을 언급하지 않아도 된다.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -373,7 +376,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cueprecise_status",
         "description": "작업 상태, 청크 진행도, 산출물 존재 여부, "
-                       "로컬 Gemini 사용량 추정을 조회한다.",
+                       "로컬 Gemini 사용량 추정을 조회한다. usage.warning 이 있으면 "
+                       "사용자에게 알린다.",
         "inputSchema": {
             "type": "object",
             "properties": {"video_id": {"type": "string"}},

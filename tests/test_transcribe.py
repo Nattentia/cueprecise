@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
@@ -251,3 +252,106 @@ class GuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(transcribe is None, "transcribe 임포트 실패")
+class ResponseStatusTests(unittest.TestCase):
+    """끊긴 응답을 정상 전사로 쓰지 않는다."""
+
+    def test_completed_and_legacy_responses_are_parsed(self) -> None:
+        for status in (None, "completed"):
+            raw = response(annotation("안녕", "0.1s", "0.4s"))
+            if status is not None:
+                raw["status"] = status
+            self.assertEqual(len(transcribe.parse_raw(raw)["words"]), 1)
+
+    def test_cut_short_statuses_are_rejected(self) -> None:
+        for status in ("incomplete", "requires_continuation", "failed", "cancelled"):
+            raw = response(annotation("안녕", "0.1s", "0.4s"))
+            raw["status"] = status
+            with self.subTest(status=status):
+                with self.assertRaises(transcribe.TranscriptionResultError):
+                    transcribe.parse_raw(raw)
+
+
+@unittest.skipIf(transcribe is None, "transcribe 임포트 실패")
+class ServerRequestCountTests(unittest.TestCase):
+    def test_continuation_hops_are_counted(self) -> None:
+        self.assertEqual(transcribe.server_requests({"continuation_ids": ["a", "b", "c"]}), 3)
+
+    def test_missing_or_empty_ids_mean_one_request(self) -> None:
+        self.assertEqual(transcribe.server_requests({}), 1)
+        self.assertEqual(transcribe.server_requests({"continuation_ids": []}), 1)
+
+
+try:
+    import httpx2 as _httpx
+    from google.genai import files as _genai_files
+except ImportError:
+    _httpx = None
+
+
+@unittest.skipIf(transcribe is None or _httpx is None, "google-genai 3.x 없음")
+class SdkRequestAccountingTests(unittest.TestCase):
+    """실제 SDK 코드를 쓰고 HTTP 전송만 가짜로 바꿔 서버 요청 수를 센다."""
+
+    def setUp(self) -> None:
+        self.posts: list[dict] = []
+        self.replies: list = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.audio = Path(self.tmp.name) / "a.mp3"
+        self.audio.write_bytes(b"\0")
+        posts, replies = self.posts, self.replies
+
+        def fake_send(client, request, **_kwargs):
+            posts.append(json.loads(request.content.decode() or "{}"))
+            reply = replies.pop(0)
+            if isinstance(reply, int):
+                return _httpx.Response(reply, json={"error": {"code": reply}}, request=request)
+            return _httpx.Response(200, json=reply, request=request)
+
+        upload = lambda _self, file, **_k: type("F", (), {  # noqa: E731
+            "uri": "https://x/files/a", "mime_type": "audio/mpeg", "name": "files/a"})()
+        patches = [
+            unittest.mock.patch.object(_httpx.Client, "send", fake_send),
+            unittest.mock.patch.object(_genai_files.Files, "upload", upload),
+            unittest.mock.patch.object(_genai_files.Files, "delete", lambda *_a, **_k: None),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    @staticmethod
+    def hop(hop_id: str, status: str, words: list[str], token: str | None = None) -> dict:
+        payload = {"id": hop_id, "status": status, "model": transcribe.MODEL,
+                   "steps": [{"type": "model_output", "content": [{
+                       "type": "text", "text": " ".join(words),
+                       "annotations": [annotation(w, "%ds" % i, "%d.5s" % i)
+                                       for i, w in enumerate(words)]}]}]}
+        if token:
+            payload["continuation_token"] = token
+        return payload
+
+    def test_transient_error_is_not_retried_silently(self) -> None:
+        self.replies.extend([503, self.hop("h", "completed", ["a"])])
+        with self.assertRaises(Exception):
+            transcribe.request_raw(str(self.audio), "ko-KR", api_key="k")
+        self.assertEqual(len(self.posts), 1, "SDK 가 장부 몰래 재시도했다")
+
+    def test_continuation_hops_are_reported_as_extra_requests(self) -> None:
+        self.replies.extend([self.hop("h1", "requires_continuation", ["a"], token="t"),
+                             self.hop("h2", "completed", ["b"])])
+        extra: list[int] = []
+        raw, _codes = transcribe.request_raw(str(self.audio), "ko-KR", api_key="k",
+                                             on_extra_requests=extra.append)
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(extra, [1])
+        self.assertEqual([w["text"] for w in transcribe.parse_raw(raw)["words"]], ["a", "b"])
+
+    def test_single_request_reports_no_extra(self) -> None:
+        self.replies.append(self.hop("h", "completed", ["a"]))
+        extra: list[int] = []
+        transcribe.request_raw(str(self.audio), None, api_key="k",
+                               on_extra_requests=extra.append)
+        self.assertEqual((len(self.posts), extra), (1, []))

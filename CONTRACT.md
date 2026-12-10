@@ -393,10 +393,23 @@ gh pr list
 
 - 일일/RPM 한도는 설정값이며 모델 한도로 하드코딩하지 않는다.
 - 카운터는 실제 요청 직전에 증가한다. API 실패와 429도 시도 횟수에 포함한다.
+- google-genai 의 자동 재시도는 끈다(`HttpRetryOptions(attempts=1)`). 켜 두면 요청
+  하나가 서버에서는 최대 5번이 되는데 장부에는 1번만 남는다.
+- SDK 가 긴 출력을 이어받으려고 요청을 더 보내면(automatic continuation,
+  응답의 `continuation_ids`), 첫 요청 말고 나간 수만큼 응답을 받은 뒤 더 센다.
+  이어받기 중간에 실패해도 이미 나간 요청을 센다.
+- 응답 `status` 가 `completed` 가 아니면(`incomplete`, `requires_continuation`,
+  `failed` 등) 끊긴 전사로 보고 쓰지 않는다. 상태 키가 없는 옛 원문은 그대로 쓴다.
 - checkpoint 재사용, render, merge, YouTube 작업은 Gemini 호출로 세지 않는다.
 - 원장은 file lock과 atomic replace로 갱신한다.
 - 예상 잔여를 넘으면 무료 모드에서는 batch 시작 전에 중단한다.
-- 429를 받으면 새 청크 호출을 중단하고 manifest에 원인을 기록한다.
+- 429를 받으면 새 청크 호출을 중단하고 manifest에 원인을 기록한다. 본문이 일일
+  한도(`PerDay`)를 말하면 장부를 설정 한도까지 올리고 `exhausted` 를 남겨, Pacific
+  자정까지 사전 점검이 막도록 한다. 분당 한도 429 는 장부를 건드리지 않는다.
+- `cueprecise_register`(전사를 돌린 경우)와 `cueprecise_status` 결과에 `usage` 를
+  싣는다: `day`, `attempts`, `daily_limit`, `remaining`, `resets_at`, `accuracy`,
+  소진 시 `exhausted`. 남은 요청이 한도의 20% 이하이거나 0이면 `warning` 문장을
+  붙인다. 에이전트는 `warning` 이 있을 때만 사용자에게 알린다.
 - 로컬 수치는 추정치이며 AI Studio의 서버 수치가 최종 권위다.
 
 ## 10. knowledge bundle과 검색 계약

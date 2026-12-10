@@ -2010,3 +2010,67 @@ class CaptionHealthTests(unittest.TestCase):
     def test_missing_captions_file_is_reported(self) -> None:
         info = pipeline.status(self.bundle)
         self.assertIsNone(info["captions"])
+
+
+class QuotaAccountingTests(unittest.TestCase):
+    """장부가 서버가 센 요청 수에서 밀리지 않는지, 에이전트에게 경고가 가는지."""
+
+    setUp = TranscribeResumeTests.setUp
+    tearDown = TranscribeResumeTests.tearDown
+
+    def _stage(self, *, daily_limit: int = 25) -> dict:
+        return pipeline.stage_transcribe(
+            self.bundle, self.job, ledger=self.ledger, api_key="k",
+            daily_limit=daily_limit, rpm_limit=None, request_interval=0.0)
+
+    def test_continuation_requests_are_added_to_the_ledger(self) -> None:
+        def hopping(*_args, on_extra_requests=None, **_kwargs):
+            on_extra_requests(2)  # 첫 요청 말고 두 번 더 갔다
+            return {"words": _words(["안녕하세요."], 0.0)}
+
+        with mock.patch.object(pipeline.transcribe_mod, "transcribe", side_effect=hopping):
+            self._stage()
+        # 청크 2개 × (첫 요청 1 + 이어받기 2)
+        self.assertEqual(usage.get_usage(self.ledger, "k")["attempts"], 6)
+
+    def test_daily_quota_429_sets_the_ledger_to_the_limit(self) -> None:
+        error = RuntimeError("Error code: 429 - RESOURCE_EXHAUSTED quotaId: "
+                             "GenerateRequestsPerDayPerProjectPerModel")
+        error.status_code = 429
+        with mock.patch.object(pipeline.transcribe_mod, "transcribe", side_effect=error):
+            with self.assertRaises(pipeline.StageError) as caught:
+                self._stage(daily_limit=25)
+        self.assertIn("한도", str(caught.exception))
+        info = usage.summary(self.ledger, "k", daily_limit=25)
+        self.assertEqual((info["remaining"], info.get("exhausted")), (0, True))
+        self.assertIn("warning", info)
+
+    def test_per_minute_429_does_not_block_the_day(self) -> None:
+        error = RuntimeError("Error code: 429 - RESOURCE_EXHAUSTED quotaId: "
+                             "GenerateRequestsPerMinutePerProjectPerModel")
+        error.status_code = 429
+        with mock.patch.object(pipeline.transcribe_mod, "transcribe", side_effect=error):
+            with self.assertRaises(pipeline.StageError):
+                self._stage()
+        self.assertEqual(usage.get_usage(self.ledger, "k")["attempts"], 1)
+
+    def test_quota_error_is_found_in_the_cause_chain(self) -> None:
+        inner = RuntimeError("429 per day limit")
+        inner.status_code = 429
+        outer = ValueError("wrapped")
+        outer.__cause__ = inner
+        self.assertTrue(pipeline._is_daily_quota_error(outer))
+        self.assertFalse(pipeline._is_daily_quota_error(RuntimeError("503 overloaded")))
+
+    def test_run_hands_the_usage_summary_to_the_agent(self) -> None:
+        fake = FakeTranscriber({"chunk-000.mp3": ["a"], "chunk-001.mp3": ["b"]})
+        video_id = "AbCdEfGhIjK"  # run() 은 11자 video_id 만 받는다
+        self.bundle = self.bundle.rename(self.root / video_id)
+        self.job["video_id"] = video_id
+        (self.bundle / "job.json").write_text(json.dumps(self.job), encoding="utf-8")
+        summary = pipeline.run(video_id, bundle_root=self.root, stages=("transcribe",),
+                               api_key="k", ledger=self.ledger, transcriber=fake,
+                               request_interval=0.0)
+        self.assertEqual(summary["usage"]["attempts"], 2)
+        self.assertEqual(summary["usage"]["remaining"], 23)
+        self.assertNotIn("warning", summary["usage"])
