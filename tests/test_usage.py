@@ -136,3 +136,56 @@ class SlotWaitTests(unittest.TestCase):
         self.assertEqual(
             usage.seconds_until_slot(self.path, self.key, rpm_limit=None,
                                      now=self.now), 0.0)
+
+
+class AgentUsageSummaryTests(unittest.TestCase):
+    """에이전트가 사용자에게 경고할지 판단할 요약."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "usage.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_count_records_several_requests_at_once(self) -> None:
+        usage.record_attempt(self.path, "k", NOW)
+        state = usage.record_attempt(self.path, "k", NOW, count=3)
+        self.assertEqual((state["attempts"], state["rpm_attempts"]), (4, 4))
+        with self.assertRaises(ValueError):
+            usage.record_attempt(self.path, "k", NOW, count=0)
+
+    def test_no_warning_while_plenty_remains(self) -> None:
+        usage.record_attempt(self.path, "k", NOW, count=10)
+        info = usage.summary(self.path, "k", daily_limit=25, now=NOW)
+        self.assertEqual((info["attempts"], info["remaining"]), (10, 15))
+        self.assertNotIn("warning", info)
+        self.assertEqual(info["accuracy"], "local estimate")
+
+    def test_warning_when_a_fifth_or_less_remains(self) -> None:
+        usage.record_attempt(self.path, "k", NOW, count=20)
+        info = usage.summary(self.path, "k", daily_limit=25, now=NOW)
+        self.assertEqual(info["remaining"], 5)
+        self.assertIn("5회 남았다", info["warning"])
+        self.assertIn("150분", info["warning"])
+
+    def test_warning_when_exhausted(self) -> None:
+        usage.record_attempt(self.path, "k", NOW, count=25)
+        info = usage.summary(self.path, "k", daily_limit=25, now=NOW)
+        self.assertEqual(info["remaining"], 0)
+        self.assertIn("모두 썼다", info["warning"])
+
+    def test_reset_is_next_pacific_midnight(self) -> None:
+        info = usage.summary(self.path, "k", daily_limit=25, now=NOW)
+        # 2026-08-30 12:00 UTC 는 Pacific 05:00 (PDT) → 다음 자정은 08-31 00:00 -07:00
+        self.assertEqual(info["resets_at"], "2026-08-31T00:00:00-07:00")
+
+    def test_mark_exhausted_raises_but_never_lowers(self) -> None:
+        usage.record_attempt(self.path, "k", NOW, count=3)
+        usage.mark_exhausted(self.path, "k", 25, NOW)
+        self.assertEqual(usage.get_usage(self.path, "k", NOW)["attempts"], 25)
+        usage.record_attempt(self.path, "k", NOW, count=5)
+        usage.mark_exhausted(self.path, "k", 25, NOW)
+        self.assertEqual(usage.get_usage(self.path, "k", NOW)["attempts"], 30)
+        with self.assertRaises(usage.UsageLimitExceeded):
+            usage.preflight(self.path, "k", 1, daily_limit=25, now=NOW)

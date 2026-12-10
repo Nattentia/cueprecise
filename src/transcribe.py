@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 MODEL = "gemini-3.5-transcribe"
+API_VERSION = "v1beta"
+"""전사 모델이 있는 API 경로. SDK 기본값(3.x 는 `v1`)에 맡기면 404 가 난다."""
 
 # Gemini 는 긴 오디오에서 드물게 단어 하나의 offset 을 손상시킨다 (관측 사례:
 # end_offset 1120.3 -> 120.3, 앞자리 누락). 단어 5,000개 중 1건 때문에 청크
@@ -207,6 +209,15 @@ def parse_raw(raw: dict[str, Any], language_codes: list[str] | None = None,
 
     `audio_secs` 를 주면 그 길이를 벗어난 timestamp 를 오류로 보고 고친다.
     """
+    status = raw.get("status") if isinstance(raw, dict) else None
+    if status not in COMPLETED_STATUSES:
+        # `incomplete`(출력 한도), `requires_continuation`(이어받기 미완),
+        # `failed` 등은 앞부분만 담긴 응답이다. 그대로 쓰면 뒷부분이 조용히
+        # 빠진 전사가 정상처럼 남는다.
+        raise TranscriptionResultError(
+            f"Gemini 응답 상태가 completed 가 아니라 {status!r} 입니다. 전사가 "
+            "중간에 끊겼을 수 있어 쓰지 않습니다."
+        )
     entries = _annotations(raw)
     words, repairs = _repair(entries, audio_secs=audio_secs)
     duplicates = len(entries) - len(words)
@@ -251,9 +262,31 @@ def from_raw(raw_path: Path) -> dict[str, Any]:
                      audio_secs=audio_secs)
 
 
+def server_requests(raw: dict[str, Any]) -> int:
+    """이 응답 하나를 만드느라 서버에 보낸 요청 수.
+
+    google-genai 3.x 는 출력이 요청당 디코드 한도에 걸리면 같은 호출 안에서
+    요청을 더 보내 이어받는다 (automatic continuation). 그때마다 오디오 입력이
+    다시 과금되고 일일 요청 한도에서도 빠진다고 봐야 한다. SDK 가 이어받은
+    요청의 id 를 `continuation_ids` 에 모아 두므로 그 길이가 곧 요청 수다.
+    키가 없으면 (2.x 응답, 저장된 옛 원문) 한 번으로 본다.
+    """
+    ids = raw.get("continuation_ids") if isinstance(raw, dict) else None
+    return max(1, len(ids)) if isinstance(ids, list) else 1
+
+
+COMPLETED_STATUSES = (None, "completed")
+"""이 상태의 응답만 전사 결과로 쓴다. `None` 은 상태 키가 없던 옛 원문이다."""
+
+
 def request_raw(audio: str, langs: str | None, *,
-                api_key: str | None = None) -> tuple[dict[str, Any], list[str] | None]:
-    """Gemini 를 호출해 응답 원문을 그대로 돌려준다. 검증하지 않는다."""
+                api_key: str | None = None,
+                on_extra_requests=None) -> tuple[dict[str, Any], list[str] | None]:
+    """Gemini 를 호출해 응답 원문을 그대로 돌려준다. 검증하지 않는다.
+
+    `on_extra_requests(n)` 은 첫 요청 말고 서버에 더 보낸 요청이 있을 때
+    불린다. 호출자는 첫 요청을 보내기 전에 1회를 이미 센다.
+    """
     if not os.path.isfile(audio):
         raise FileNotFoundError(f"오디오 파일이 없습니다: {audio}")
     provider_key = api_key or os.environ.get("GEMINI_API_KEY")
@@ -261,8 +294,24 @@ def request_raw(audio: str, langs: str | None, *,
         raise EnvironmentError("GEMINI_API_KEY 환경변수가 설정되지 않았습니다.")
 
     from google import genai  # SDK 는 실제 호출 경로에서만 필요하다.
+    from google.genai import errors as genai_errors
+    from google.genai import types as genai_types
 
-    client = genai.Client(api_key=provider_key)
+    # SDK 는 기본으로 408·429·5xx·연결 오류에서 최대 4번 조용히 재시도한다
+    # (요청 하나가 서버에서는 5번이 된다). 그러면 로컬 장부가 실제 요청 수보다
+    # 적게 센다. 재시도를 끄고, 실패는 지금처럼 청크 실패로 올려 재실행으로
+    # 이어 간다. 재실행은 장부에 다시 1회로 남는다.
+    #
+    # google-genai 3.x 는 Interactions 를 기본으로 `/v1` 에 보내는데, 그
+    # 경로에는 `gemini-3.5-transcribe` 가 없어 404 가 난다 (2026-12-10 실호출:
+    # "Model ... not found. If this model or capability is only available in
+    # v1beta, set the API version to 'v1beta'"). 2.x 는 `/v1beta` 를 썼다.
+    client = genai.Client(
+        api_key=provider_key,
+        http_options=genai_types.HttpOptions(
+            api_version=API_VERSION,
+            retry_options=genai_types.HttpRetryOptions(attempts=1)),
+    )
     uploaded = client.files.upload(file=audio)
     codes = None
     try:
@@ -279,12 +328,18 @@ def request_raw(audio: str, langs: str | None, *,
             codes = [s.strip() for s in langs.split(",") if s.strip()]
             cfg["language_codes"] = codes
 
-        interaction = client.interactions.create(
-            model=MODEL,
-            input=[{"type": "audio", "uri": uploaded.uri,
-                    "mime_type": uploaded.mime_type or "audio/mpeg"}],
-            generation_config={"transcription_config": cfg},
-        )
+        try:
+            interaction = client.interactions.create(
+                model=MODEL,
+                input=[{"type": "audio", "uri": uploaded.uri,
+                        "mime_type": uploaded.mime_type or "audio/mpeg"}],
+                generation_config={"transcription_config": cfg},
+            )
+        except genai_errors.ContinuationInterruptedError as error:
+            # 이어받기 도중 실패: 끝난 요청들과 실패한 요청이 모두 서버에 갔다.
+            if on_extra_requests is not None and error.continuation_ids:
+                on_extra_requests(len(error.continuation_ids))
+            raise
     finally:
         try:
             client.files.delete(name=uploaded.name)
@@ -295,18 +350,25 @@ def request_raw(audio: str, langs: str | None, *,
                 stacklevel=2,
             )
 
-    return json.loads(interaction.model_dump_json(exclude_none=True)), codes
+    raw = json.loads(interaction.model_dump_json(exclude_none=True))
+    extra = server_requests(raw) - 1
+    if extra and on_extra_requests is not None:
+        on_extra_requests(extra)
+    return raw, codes
 
 
 def transcribe(audio: str, langs: str | None, raw_path: Path | None = None,
                meta: dict[str, Any] | None = None,
-               api_key: str | None = None) -> dict:
+               api_key: str | None = None,
+               on_extra_requests=None) -> dict:
     """`meta` 는 이 응답이 어느 입력에 대한 것인지 적어 두는 꼬리표다.
 
     저장된 응답을 나중에 재사용할 때, 그 사이 청크 경계나 입력 오디오가
     바뀌었으면 재사용하면 안 된다. 그 판단에 쓸 근거를 함께 남긴다.
+    `on_extra_requests` 는 `request_raw` 를 본다.
     """
-    raw, codes = request_raw(audio, langs, api_key=api_key)
+    raw, codes = request_raw(audio, langs, api_key=api_key,
+                             on_extra_requests=on_extra_requests)
     if raw_path is not None:
         # 파싱 전에 저장한다. 파싱이 실패해도 소모한 호출이 날아가지 않는다.
         payload: dict[str, Any] = {"model": MODEL, "requested_langs": langs or "auto",

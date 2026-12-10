@@ -2586,3 +2586,95 @@ passed**(신규 27개), 58 subtests 그대로.
 `--force`) 메타데이터가 갱신되며 알게 된다. yt-dlp가 `playable_in_embed`를
 안 주는 추출기·구버전에서는 항상 판정 불가로 남아 차단이 전혀 동작하지
 않는다 — 그런 환경에서는 이 기능이 조용히 무력화된다는 뜻이다.
+
+## 2026-12-10 · google-genai 를 3.9.0 으로 올리고 하한도 같이 올린다
+
+**무엇:** `uv.lock` 의 google-genai 2.20.0 → 3.9.0. `requirements.txt`·`pyproject.toml`
+하한 `>=1.0.0` → `>=3.9.0`. Windows 설치 파일 워크플로에 내장 Python 이 SDK 를
+임포트해 클라이언트를 만드는 스모크 검사를 추가.
+
+**왜:** 하한이 `>=1.0.0` 이라 `pip install` 사용자는 이미 3.x 를 받고, MCPB 는
+lock 으로 2.20.0 을 받고 있었다. 같은 코드가 두 SDK 메이저 위에서 돌았다. 다음
+작업(`custom_vocabulary` 로 영어 용어 인식 유도)을 한 버전 위에서 검증하려고
+둘을 맞췄다.
+
+**3.x 에서 바뀐 것 (휠 소스 비교):**
+- HTTP 계층이 `httpx` → `httpx2`, 인증서 검증에 `truststore`(OS 인증서 저장소) 추가.
+  Python 하한 3.11 — 이 프로젝트 하한과 같다.
+- 호출 경로 `/v1beta/interactions` → `/v1/interactions`. SDK 가 알아서 바꾼다.
+- `TranscriptionConfig` 최상위의 `diarization_mode`·`timestamp_granularities` 가
+  deprecated. 우리는 처음부터 `mode` 객체 안에 넣었으므로 바꿀 것이 없다.
+- `adaptation_phrases` deprecated, `custom_vocabulary` 가 대체.
+- `word_info` 에 단어별 `language_code` 추가 (verbatim 모드). 지금은 읽지 않는다.
+
+**검증:** HTTP 계층만 가짜로 바꿔 `transcribe.request_raw` 를 2.20.0·3.9.0 양쪽에서
+돌렸다. 요청 본문이 같고 경고가 없으며, 같은 응답에서 같은 단어 배열이 나왔다.
+`pip install .` 한 새 venv 에서 전체 테스트 통과. Windows 대상 `uv pip install
+--target --only-binary :all:` 도 새 의존성까지 바이너리로 해결됐다.
+
+**남은 위험:** 실제 API 호출로는 확인하지 못했다. truststore 가 내장 Python 에서
+Windows 인증서 저장소를 읽는지는 Windows CI 스모크 검사와 실제 전사 한 번으로
+확인해야 한다.
+
+## 2026-12-10 · Gemini 요청 장부가 밀리는 원인 두 가지를 막고, 한도 경고를 에이전트에게 넘긴다
+
+**문제:** 전사가 실패하면 로컬 장부가 서버 집계보다 적게 세는 일이 있었다.
+
+**원인 (SDK 코드를 그대로 쓰고 HTTP 만 가짜로 바꿔 확인):**
+- google-genai 는 2.x·3.x 모두 기본으로 408·409·429·5xx·연결 오류에서 최대 4번
+  조용히 재시도한다. 503 을 계속 주면 `interactions.create` 한 번에 POST 가 5번
+  나갔다. 우리는 청크당 1번만 센다. 429(한도 초과)에서도 재시도하므로 한도
+  근처에서 낭비가 겹친다.
+- 3.x 는 출력이 요청당 디코드 한도에 걸리면 같은 호출 안에서 요청을 더 보내
+  이어받는다(automatic continuation). hop 이 2개면 POST 2번, 오디오 입력도 두 번
+  과금된다(usage 의 input 이 1000 → 2050). 2.20.0 에는 이 처리가 없었고 우리는
+  응답 `status` 를 보지 않았으므로, 그 시절 끊긴 응답이 있었다면 앞부분만 조용히
+  전사로 쓰였을 수 있다.
+
+**결정:**
+- SDK 재시도를 끈다(`attempts=1`). 실패는 지금처럼 청크 실패로 올리고 재실행으로
+  이어 간다. 재실행도 장부에 남는다.
+- `continuation_ids` 길이만큼 요청을 센다. 이어받기 중간 실패도 센다.
+- `status != completed` 응답은 쓰지 않는다.
+- 일일 한도 429 를 받으면 장부를 한도까지 올린다(서버가 정답이다). 분당 한도
+  429 와는 `quotaId` 의 PerDay 여부로 구분한다.
+- `register`·`status` 결과에 `usage` 를 늘 싣고, 남은 요청이 20% 이하(25회
+  기준 5회)면 `warning` 을 붙인다. 도구 설명에 "warning 이 있을 때만 사용자에게
+  알린다" 고 적어, 평소에는 사용자를 귀찮게 하지 않는다.
+
+**남은 위험:** 쿼터는 API 키가 아니라 Cloud 프로젝트 단위라, 같은 프로젝트의
+다른 키·앱이 쓴 몫은 여전히 모른다. 그 경우는 일일 한도 429 가 와야 장부가
+맞춰진다. 업로드가 실패해도 1회로 세는 과다 계상은 그대로 둔다(안전한 쪽).
+실제 API 로 일일 한도 429 본문의 모양은 아직 확인하지 못했다.
+
+## 2026-12-10 · 정정: SDK 3.x 기본 경로 `/v1` 에는 전사 모델이 없다 — `v1beta` 로 고정
+
+**무엇이 틀렸나:** 같은 날 위 항목에 "호출 경로 `/v1beta` → `/v1`. SDK 가 알아서
+바꾼다" 고 적었다. 틀렸다. 실호출(메인테이너 로컬, 키 사용)에서 3.9.0 기본 설정의
+첫 요청이 404 였다: `Model 'gemini-3.5-transcribe' not found. If this model or
+capability is only available in v1beta, set the API version to 'v1beta'`. 그대로
+병합했다면 모든 전사가 실패했다.
+
+**왜 놓쳤나:** 검증을 HTTP 만 가짜로 바꿔서 했다. 요청 URL 이 `/v1` 인 것을 출력으로
+보고도, 가짜 서버가 어떤 경로든 200 을 주니 차이가 드러나지 않았다. 가짜 응답
+검증은 "우리가 무엇을 보내는가" 까지만 증명한다. 서버가 받아 주는지는 증명하지
+않는다.
+
+**결정:** `HttpOptions(api_version="v1beta")` 로 고정하고, 요청 경로가
+`/v1beta/interactions` 인지 테스트로 못박았다(고치기 전 코드에서 실패 확인).
+
+**같은 실호출(모델 호출 4회)과 기존 원문 34개 집계에서 확인한 것:**
+- `start_index`/`end_index` 는 content `text` 의 UTF-8 바이트 색인이다(80,111/80,111
+  일치). text 에 `. , ?` 는 있고 줄바꿈·화자 표시는 없다.
+- 단어별 `language_code` 는 과거·현재 응답 어디에도 값이 없다. 쓸 수 없다.
+- 오디오 입력은 정확히 초당 25토큰.
+- `background=True` 는 동작한다(생성 4.3초 후 in_progress, 총 16.4초, 폴링 중 429 없음).
+  폴링 get 이 일일 한도에 잡히는지는 모른다.
+- 오디오 `processing`(static 구간)은 `v1beta` 에서 동작하고, offset 은 구간 시작
+  기준이며 구간 길이만 과금된다(90초 → 2,250토큰).
+- `custom_vocabulary` 는 화자 구분·단어 타임스탬프와 함께 보내도 **거부되지 않았다**
+  (문서·포럼과 반대). 효과는 이 한 번으로는 판단 못 한다.
+- 응답 `status` 는 모두 `completed` 였는데 끝이 잘린 청크가 있었다(I-mYgLkzgss
+  마지막 약 28초, 자막 227자 있음). 앞이 빠진 청크도 있었다(kuDSAIw11ab 청크 2, 겹침
+  구간 앞 청크 22단어 대 0단어). status 검사만으로는 잘림을 못 막는다.
+- 화자 라벨 없이 892단어가 연속으로 온 청크가 있었다(F9I7…).

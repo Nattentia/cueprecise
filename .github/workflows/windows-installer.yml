@@ -66,6 +66,11 @@ jobs:
         run: |
           ./build/windows/release/py/python.exe -m mcp_server --help
           ./build/windows/release/py/python.exe -m yt_dlp --version
+          # transcribe 는 SDK 를 실제 호출 때만 임포트해서 위 --help 로는 안 걸린다.
+          # google-genai 3.x 는 HTTP 계층을 httpx2·truststore 로 바꿨으니, 내장
+          # Python 에서 클라이언트를 만들 수 있는지 네트워크 없이 확인한다.
+          ./build/windows/release/py/python.exe -c "from google import genai; c = genai.Client(api_key='dummy'); c.interactions; c.files; print('google-genai', genai.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw "google-genai 를 내장 Python 에서 불러오지 못했다" }
           ./build/windows/release/py/ffmpeg.exe -version
           ./build/windows/release/py/ffprobe.exe -version
       # 설치 프로그램이 실제로 하는 일을 격리된 임시 위치에서 확인한다.

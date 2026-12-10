@@ -123,8 +123,15 @@ def get_usage(path: Path, api_key: str, now: datetime | None = None) -> dict[str
     return {"day": day, "attempts": int(entry.get("attempts", 0)), "rpm_attempts": len(recent)}
 
 
-def record_attempt(path: Path, api_key: str, now: datetime | None = None) -> dict[str, Any]:
-    """Increment immediately before a real API request, including retries."""
+def record_attempt(path: Path, api_key: str, now: datetime | None = None,
+                   *, count: int = 1) -> dict[str, Any]:
+    """Increment immediately before a real API request, including retries.
+
+    `count` 는 한 번에 여러 요청을 기록할 때 쓴다. SDK 가 긴 출력을 이어받느라
+    요청을 더 보낸 것은 응답을 받은 뒤에야 알 수 있어서, 그때 한꺼번에 센다.
+    """
+    if count < 1:
+        raise ValueError("count 는 1 이상이어야 합니다.")
     utc_now, day = _clock(now)
     digest = key_hash(api_key)
     lock_path = path.with_suffix(path.suffix + ".lock")
@@ -136,11 +143,89 @@ def record_attempt(path: Path, api_key: str, now: datetime | None = None) -> dic
             value for value in entry.get("recent_utc", [])
             if datetime.fromisoformat(value) > cutoff
         ]
-        recent.append(utc_now.isoformat())
-        entry["attempts"] = int(entry.get("attempts", 0)) + 1
+        recent.extend([utc_now.isoformat()] * count)
+        entry["attempts"] = int(entry.get("attempts", 0)) + count
         entry["recent_utc"] = recent
         _atomic_write(path, payload)
         return {"day": day, "attempts": entry["attempts"], "rpm_attempts": len(recent)}
+
+
+def mark_exhausted(path: Path, api_key: str, daily_limit: int,
+                   now: datetime | None = None) -> dict[str, Any]:
+    """서버가 일일 한도 소진(429)을 알렸을 때 로컬 장부를 한도까지 올린다.
+
+    로컬 장부는 서버가 실제로 센 것보다 적을 수 있다 (다른 앱이 같은 프로젝트
+    쿼터를 쓰거나, 장부 도입 전 호출 등). 서버가 "오늘 끝" 이라고 했으면 그것이
+    정답이므로, 다음 작업의 사전 점검이 Pacific 자정까지 막도록 맞춘다. 이미
+    한도보다 많이 센 값은 줄이지 않는다.
+    """
+    if daily_limit <= 0:
+        raise ValueError("daily_limit 은 1 이상이어야 합니다.")
+    _, day = _clock(now)
+    digest = key_hash(api_key)
+    with _file_lock(path.with_suffix(path.suffix + ".lock")):
+        payload = _read(path)
+        entry = _entry(payload, digest, day)
+        entry["attempts"] = max(int(entry.get("attempts", 0)), daily_limit)
+        entry["exhausted"] = True
+        _atomic_write(path, payload)
+        return {"day": day, "attempts": entry["attempts"], "exhausted": True}
+
+
+WARN_FRACTION = 0.2
+"""남은 요청이 일일 한도의 이 비율 이하이면 에이전트에게 경고를 넘긴다."""
+
+CHUNK_MINUTES = 30
+"""청크 하나가 담을 수 있는 최대 길이(분). 화자 구분·단어 타임스탬프를 켠 상한."""
+
+
+def _reset_at(now: datetime | None = None) -> datetime:
+    pacific_now = (now or datetime.now(timezone.utc)).astimezone(PACIFIC)
+    return datetime.combine(pacific_now.date() + timedelta(days=1),
+                            datetime.min.time(), PACIFIC)
+
+
+def summary(path: Path, api_key: str, *, daily_limit: int,
+            now: datetime | None = None) -> dict[str, Any]:
+    """에이전트에게 돌려줄 사용량 요약. 한도가 가까우면 `warning` 을 붙인다.
+
+    평소에는 사용자에게 말할 필요가 없는 정보다. `warning` 이 있을 때만
+    에이전트가 사용자에게 전하도록 도구 설명에 적어 둔다.
+    """
+    if daily_limit <= 0:
+        raise ValueError("daily_limit 은 1 이상이어야 합니다.")
+    utc_now, day = _clock(now)
+    digest = key_hash(api_key)
+    with _file_lock(path.with_suffix(path.suffix + ".lock")):
+        payload = _read(path)
+        entry = payload.get("keys", {}).get(digest, {}).get("days", {}).get(day, {})
+    attempts = int(entry.get("attempts", 0))
+    remaining = max(0, daily_limit - attempts)
+    reset = _reset_at(utc_now)
+    info: dict[str, Any] = {
+        "day": day,
+        "attempts": attempts,
+        "daily_limit": daily_limit,
+        "remaining": remaining,
+        "resets_at": reset.isoformat(),
+        "accuracy": "local estimate",
+    }
+    if entry.get("exhausted"):
+        info["exhausted"] = True
+    threshold = max(1, int(daily_limit * WARN_FRACTION + 0.999))
+    if remaining == 0:
+        info["warning"] = (
+            "오늘 Gemini 전사 요청을 모두 썼다 (로컬 추정 %d/%d회). 새 영상 전사는 "
+            "%s (Pacific 자정)에 한도가 초기화된 뒤 가능하다. 사용자에게 알려라."
+            % (attempts, daily_limit, reset.isoformat()))
+    elif remaining <= threshold:
+        info["warning"] = (
+            "오늘 Gemini 전사 요청이 %d회 남았다 (로컬 추정, 한도 %d회). 요청 1회가 "
+            "최대 %d분 분량이라 약 %d분 길이의 영상까지 더 전사할 수 있다. 초기화는 "
+            "%s (Pacific 자정). 사용자에게 알려라."
+            % (remaining, daily_limit, CHUNK_MINUTES, remaining * CHUNK_MINUTES,
+               reset.isoformat()))
+    return info
 
 
 def seconds_until_slot(
@@ -208,10 +293,7 @@ def preflight(
 
 def format_status(status: dict[str, Any], now: datetime | None = None) -> str:
     _, day = _clock(now)
-    pacific_now = (now or datetime.now(timezone.utc)).astimezone(PACIFIC)
-    reset = datetime.combine(
-        pacific_now.date() + timedelta(days=1), datetime.min.time(), PACIFIC
-    )
+    reset = _reset_at(now)
     return "\n".join([
         f"오늘 로컬 기록: {status['attempts']}회",
         f"이번 작업 예상: {status['expected_calls']}회",

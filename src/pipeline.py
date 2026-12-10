@@ -999,6 +999,28 @@ def _reusable_raw(bundle: Path, job: dict[str, Any], chunk: dict[str, Any],
     return path
 
 
+def _is_daily_quota_error(error: BaseException) -> bool:
+    """429 중에서도 '오늘 몫을 다 씀' 인지. 분당 한도 429 와 구분한다.
+
+    서버는 429 본문에 `quotaId` 로 `GenerateRequestsPerDayPerProjectPerModel`
+    같은 이름을 싣는다 (세부가 빠진 429 도 있다). 이름에 PerDay 가 있거나 본문이
+    하루 한도를 말할 때만 일일 소진으로 본다. 근거가 없으면 장부를 건드리지
+    않는다 — 분당 한도 429 로 하루를 통째로 막으면 안 된다.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        status = getattr(current, "status_code", None) or getattr(current, "code", None)
+        text = str(current)
+        if status == 429 or "RESOURCE_EXHAUSTED" in text:
+            lowered = text.lower()
+            if "perday" in lowered or "per day" in lowered or "per_day" in lowered:
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key: str,
                      daily_limit: int, rpm_limit: int | None,
                      request_interval: float, free_mode: bool = True,
@@ -1086,11 +1108,15 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
             _save_job(bundle, job)  # 요청 직전 checkpoint
             usage.record_attempt(ledger, api_key)
             calls_made += 1
+            def _count_extra(count: int) -> None:
+                usage.record_attempt(ledger, api_key, count=count)
+
             try:
                 result = (transcriber(str(chunk_mp3), langs) if transcriber is not None
                           else transcribe_mod.transcribe(
                               str(chunk_mp3), langs, raw_path=raw_path,
-                              meta=_raw_meta(job, chunk, langs), api_key=api_key))
+                              meta=_raw_meta(job, chunk, langs), api_key=api_key,
+                              on_extra_requests=_count_extra))
             except Exception as error:
                 safe_error = configuration.mask_secrets(str(error), api_key)
                 chunk["status"] = "failed"
@@ -1098,7 +1124,12 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
                 job["status"] = "partial"
                 _save_job(bundle, job)
                 hint = ""
-                if raw_path.exists():
+                if _is_daily_quota_error(error):
+                    usage.mark_exhausted(ledger, api_key, daily_limit)
+                    hint = (" Gemini 가 오늘 요청 한도를 다 썼다고 알렸다. 로컬 장부를 "
+                            "한도(%d회)로 맞췄다. Pacific 자정에 초기화된 뒤 같은 명령을 "
+                            "다시 실행하면 이어서 진행한다." % daily_limit)
+                elif raw_path.exists():
                     hint = (" 응답 원문은 %s 에 남아 있으므로 재실행 시 호출 없이 "
                             "다시 시도한다." % raw_path)
                 raise StageError(
@@ -1416,6 +1447,10 @@ def run(url: str, *, bundle_root: Path = Path("data"),
                                        request_interval=request_interval,
                                        transcriber=transcriber, force=force)
                 summary["stages"][stage] = {"status": job["status"]}
+                # 사용자에게 매번 말할 정보는 아니지만, 한도가 가까우면 에이전트가
+                # 경고할 수 있도록 결과에 싣는다 (`warning` 이 있을 때만 전한다).
+                summary["usage"] = usage.summary(ledger, resolved_api_key,
+                                                 daily_limit=daily_limit)
             elif stage == "assemble":
                 job = job if job is not None else _load_job(bundle)
                 payload = stage_assemble(bundle, job)
@@ -1534,10 +1569,7 @@ def status(bundle: Path, *, ledger: Path | None = None, api_key: str | None = No
     info["optional_artifacts"] = [name for stage in OPTIONAL_STAGES
                                   for name in STAGE_ARTIFACTS.get(stage, ())]
     if ledger is not None and api_key:
-        current = usage.get_usage(ledger, api_key)
-        info["usage"] = {**current, "daily_limit": daily_limit,
-                         "remaining": max(0, daily_limit - current["attempts"]),
-                         "accuracy": "local estimate"}
+        info["usage"] = usage.summary(ledger, api_key, daily_limit=daily_limit)
     return info
 
 
