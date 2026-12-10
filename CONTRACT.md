@@ -19,12 +19,11 @@ claude 는 필요할 때 이 파일을 고치고, 고친 이유를 `DECISIONS/cl
 | `src/audio.py` | claude | 읽기만 |
 | `src/usage.py` | claude | 읽기만 |
 | `src/speakers.py` | claude | 읽기만 |
-| `src/completeness.py` | claude | 읽기만 |
 | `CONTRACT.md` | 사람 | 읽기만 |
 | `DECISIONS/codex.md` | codex | 읽기만 (codex 복귀 전까지 동결) |
 | `DECISIONS/claude.md` | claude | 읽기만 |
 | `tests/fixtures/**` | 사람 | 읽기만 |
-| `tests/test_transcribe.py`, `tests/test_merge.py`, `tests/test_audio.py`, `tests/test_usage.py`, `tests/test_speakers.py`, `tests/test_completeness.py` | claude | 읽기만 |
+| `tests/test_transcribe.py`, `tests/test_merge.py`, `tests/test_audio.py`, `tests/test_usage.py`, `tests/test_speakers.py` | claude | 읽기만 |
 | `src/pipeline.py` | claude | 읽기만 |
 | `src/context.py` | claude | 읽기만 |
 | `src/visual.py` | claude | 읽기만 |
@@ -723,27 +722,3 @@ data/<video_id>/
 - MCP 프로세스 안의 HTTP 서버가 `127.0.0.1` 에만 연다.
 - `video_id` 는 `[A-Za-z0-9_-]{11}` 만 받는다. 번역·전사 읽기 외 파일은 내주지 않는다.
 - 뷰어는 읽기만 한다. 번역이 없는 문장은 영어로 보인다.
-
-## 17. coverage.json — 전사 누락 점검
-
-Gemini 는 `status: completed` 로 답하면서 청크의 앞이나 끝을 빠뜨린다(2026-12-10 실측:
-마지막 청크 끝 약 28초, 둘째 청크 앞 약 10초). `assemble` 이 청크를 이어 붙인 직후
-`completeness.check` 가 Gemini 호출 없이 판정하고 `derived/coverage.json` 에 쓴다.
-
-- `holes`: 이어 붙인 전사에서 단어가 없는 구간이 `GAP_SECS`(10초) 이상이고, 같은 시간대
-  YouTube 자막에 말이 있는 곳(괄호 표시·♪·공백을 뺀 글자가 초당 1.5자 이상, 최소 15자).
-  `start`, `end`, `secs`, `caption_chars`, `caption_text`(앞 80자). 자막이 없으면 판정하지
-  않고 `captions: "none"` 으로 둔다. 단어는 시작 순으로 보고, 덮은 끝 시각은 최댓값을
-  들고 간다(겹쳐 말하기, 시작보다 끝이 이른 단어 때문).
-- `chunks`: 청크마다 `head_gap`/`tail_gap`(청크 경계와 첫·마지막 단어 사이), 그 빈 곳에
-  자막상 말이 있었으면 `head_cut`/`tail_cut`(초), `missing_speaker_words`,
-  `longest_missing_speaker_run`.
-- `boundaries`: 인접 청크의 겹침 구간 `[다음 청크 시작, 앞 청크 끝]` 에서 양쪽 단어 수,
-  단어열 일치도(`difflib`), 한쪽이 0이고 다른 쪽이 3단어 이상이면 `suspect`
-  (`tail_cut`: 앞 청크 끝이 잘림, `head_cut`: 뒤 청크 앞이 잘림). 겹침이 메웠다면 실제
-  구멍은 없으므로 경고하지 않는다. 겹침 길이를 정하는 근거로 기록만 한다.
-- `warning`: 구멍이 있거나, 화자 라벨 없는 단어가 20개 이상 연속인 청크가 있으면 붙는다.
-  `cueprecise_register`(assemble 을 돌린 경우)와 `cueprecise_status` 가 `coverage` 요약
-  (`captions`, `holes`, `boundary_suspects`, `warning`)을 싣는다. 에이전트는 `warning` 을
-  사용자에게 알리고, 그 시간대를 근거로 답할 때 밝힌다.
-- 판정은 전사를 지우거나 고치지 않는다. 다시 전사할지는 사람이나 에이전트가 정한다.

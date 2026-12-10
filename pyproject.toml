@@ -40,7 +40,6 @@ package-dir = { "" = "src" }
 py-modules = [
   "audio",
   "chapters",
-  "completeness",
   "configuration",
   "context",
   "credential_store",
