@@ -20,7 +20,7 @@ classifiers = [
 ]
 dependencies = [
   "yt-dlp>=2025.1.15",
-  "google-genai>=1.0.0",
+  "google-genai>=3.9.0",
 ]
 
 [project.optional-dependencies]

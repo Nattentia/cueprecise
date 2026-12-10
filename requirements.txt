@@ -9,4 +9,4 @@
 # Windows 가 아닌 환경에서만 tesseract 가 예비로 필요하다 (선택).
 
 yt-dlp>=2025.1.15          # 오디오·영상·자막·메타데이터 취득
-google-genai>=1.0.0        # transcribe 단계에서만 쓴다
+google-genai>=3.9.0        # transcribe 단계에서만 쓴다

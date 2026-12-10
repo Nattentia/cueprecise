@@ -2586,3 +2586,32 @@ passed**(신규 27개), 58 subtests 그대로.
 `--force`) 메타데이터가 갱신되며 알게 된다. yt-dlp가 `playable_in_embed`를
 안 주는 추출기·구버전에서는 항상 판정 불가로 남아 차단이 전혀 동작하지
 않는다 — 그런 환경에서는 이 기능이 조용히 무력화된다는 뜻이다.
+
+## 2026-12-10 · google-genai 를 3.9.0 으로 올리고 하한도 같이 올린다
+
+**무엇:** `uv.lock` 의 google-genai 2.20.0 → 3.9.0. `requirements.txt`·`pyproject.toml`
+하한 `>=1.0.0` → `>=3.9.0`. Windows 설치 파일 워크플로에 내장 Python 이 SDK 를
+임포트해 클라이언트를 만드는 스모크 검사를 추가.
+
+**왜:** 하한이 `>=1.0.0` 이라 `pip install` 사용자는 이미 3.x 를 받고, MCPB 는
+lock 으로 2.20.0 을 받고 있었다. 같은 코드가 두 SDK 메이저 위에서 돌았다. 다음
+작업(`custom_vocabulary` 로 영어 용어 인식 유도)을 한 버전 위에서 검증하려고
+둘을 맞췄다.
+
+**3.x 에서 바뀐 것 (휠 소스 비교):**
+- HTTP 계층이 `httpx` → `httpx2`, 인증서 검증에 `truststore`(OS 인증서 저장소) 추가.
+  Python 하한 3.11 — 이 프로젝트 하한과 같다.
+- 호출 경로 `/v1beta/interactions` → `/v1/interactions`. SDK 가 알아서 바꾼다.
+- `TranscriptionConfig` 최상위의 `diarization_mode`·`timestamp_granularities` 가
+  deprecated. 우리는 처음부터 `mode` 객체 안에 넣었으므로 바꿀 것이 없다.
+- `adaptation_phrases` deprecated, `custom_vocabulary` 가 대체.
+- `word_info` 에 단어별 `language_code` 추가 (verbatim 모드). 지금은 읽지 않는다.
+
+**검증:** HTTP 계층만 가짜로 바꿔 `transcribe.request_raw` 를 2.20.0·3.9.0 양쪽에서
+돌렸다. 요청 본문이 같고 경고가 없으며, 같은 응답에서 같은 단어 배열이 나왔다.
+`pip install .` 한 새 venv 에서 전체 테스트 통과. Windows 대상 `uv pip install
+--target --only-binary :all:` 도 새 의존성까지 바이너리로 해결됐다.
+
+**남은 위험:** 실제 API 호출로는 확인하지 못했다. truststore 가 내장 Python 에서
+Windows 인증서 저장소를 읽는지는 Windows CI 스모크 검사와 실제 전사 한 번으로
+확인해야 한다.
