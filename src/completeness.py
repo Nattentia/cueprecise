@@ -62,9 +62,12 @@ def _cue_bounds(cue: dict[str, Any]) -> tuple[float, float] | None:
 
 def caption_evidence(cues: list[dict[str, Any]], start: float, end: float
                      ) -> tuple[int, str]:
-    """[start, end] 에 걸친 자막 글자 수와 앞부분 발췌.
+    """[start, end] 안에서 시작한 자막의 글자 수와 앞부분 발췌.
 
-    구간에 일부만 걸친 자막은 걸친 시간 비율만큼만 센다.
+    구간보다 먼저 시작한 자막은 세지 않는다. 로컬 검증(2026-12-10, 번들 23개)의
+    오탐 2곳이 모두 그랬다: 구멍 앞에서 이미 전사된 말의 자막 큐가 뒤따르는
+    무음·박수 위로 길게 늘어져 있었다. 구간 안에서 시작했지만 밖으로 이어지는
+    자막은 구간에 걸친 시간 비율만큼만 센다.
     """
     chars = 0.0
     parts: list[str] = []
@@ -73,7 +76,9 @@ def caption_evidence(cues: list[dict[str, Any]], start: float, end: float
         if bounds is None:
             continue
         cue_start, cue_end = bounds
-        overlap = min(end, cue_end) - max(start, cue_start)
+        if cue_start < start or cue_start >= end:
+            continue
+        overlap = min(end, cue_end) - cue_start
         if overlap <= 0:
             continue
         span = cue_end - cue_start

@@ -65,6 +65,16 @@ class HoleTests(unittest.TestCase):
         self.assertEqual(result["holes"], [])
         self.assertNotIn("warning", result)
 
+    def test_caption_stretching_over_silence_is_not_a_hole(self) -> None:
+        # 로컬 검증의 오탐 2곳(7_XK7mGMm1E 785~802초 무음, F9I7llmuhAk 박수):
+        # 구멍보다 먼저 시작한 자막 큐 하나가 무음 위로 길게 늘어져 있었다.
+        # 그 자막의 말은 구멍 앞에서 이미 전사됐다.
+        ws = words(0, 40) + words(57, 100)
+        captions = (cues(0, 38) + [{"start": 38.0, "end": 57.0, "text": "가나다라마바사아자차" * 5}]
+                    + cues(57, 100))
+        result = completeness.check([chunk(0, 0, 100, ws)], ws, captions)
+        self.assertEqual(result["holes"], [])
+
     def test_short_pause_is_not_a_hole(self) -> None:
         ws = words(0, 40) + words(48, 100)
         result = completeness.check([chunk(0, 0, 100, ws)], ws, cues(0, 100))
@@ -147,10 +157,15 @@ class SpeakerTests(unittest.TestCase):
 
 
 class CaptionEvidenceTests(unittest.TestCase):
-    def test_partial_cue_counts_its_share(self) -> None:
+    def test_cue_starting_inside_counts_its_share_within(self) -> None:
+        chars, _ = completeness.caption_evidence(
+            [{"start": 5, "end": 15, "text": "가" * 20}], 5, 10)
+        self.assertEqual(chars, 10)
+
+    def test_cue_starting_before_the_span_is_not_evidence(self) -> None:
         chars, _ = completeness.caption_evidence(
             [{"start": 0, "end": 10, "text": "가" * 20}], 5, 10)
-        self.assertEqual(chars, 10)
+        self.assertEqual(chars, 0)
 
     def test_markers_and_spaces_are_not_speech(self) -> None:
         chars, _ = completeness.caption_evidence(
