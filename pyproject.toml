@@ -39,6 +39,7 @@ cueprecise-mcp = "mcp_server:main"
 package-dir = { "" = "src" }
 py-modules = [
   "audio",
+  "boundaries",
   "chapters",
   "completeness",
   "configuration",
@@ -58,6 +59,7 @@ py-modules = [
   "subtitle",
   "summary",
   "transcribe",
+  "transcript_coverage",
   "usage",
   "viewer",
   "visual",

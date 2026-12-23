@@ -13,11 +13,38 @@ import audio
 
 
 class ChunkPlanTests(unittest.TestCase):
+    def test_default_plan_is_15_minute_base_with_20_minute_cap(self) -> None:
+        # 15분 단위로 시작하고 자투리는 나눠 붙인다. 한 청크는 20분을 넘지 않는다.
+        def plan(minutes: float) -> tuple[int, float]:
+            chunks = audio.plan_chunks(minutes * 60)
+            return len(chunks), round(max(c["end"] - c["start"] for c in chunks) / 60, 2)
+        self.assertEqual(plan(16)[0], 1)
+        self.assertEqual(plan(20)[0], 1)
+        self.assertEqual(plan(21)[0], 2)
+        self.assertEqual(plan(39)[0], 2)            # 13분 3개가 아니라 19.5분 2개
+        self.assertAlmostEqual(plan(39)[1], 19.67)  # 둘째 청크는 겹침 10초 포함
+        self.assertEqual(plan(40)[0], 3)            # 20분 2개는 겹침 때문에 상한 초과
+        self.assertEqual(plan(60)[0], 4)
+        for minutes in (5, 16, 21, 39, 40, 44, 59, 60, 61, 75, 120, 181):
+            chunks = audio.plan_chunks(minutes * 60)
+            self.assertLessEqual(max(c["end"] - c["start"] for c in chunks),
+                                 audio.DEFAULT_CHUNK_MAX_SECS + 1e-6, minutes)
+            self.assertEqual(chunks[-1]["end"], minutes * 60)
+
+    def test_legacy_plan_without_target_is_unchanged(self) -> None:
+        # 옛 번들(기준 길이 없음)은 예전 경계를 그대로 다시 만들어야 재전사가 없다.
+        chunks = audio.plan_chunks(1692.441, chunk_max_secs=1790.0, target_secs=None)
+        self.assertEqual([(c["start"], c["end"]) for c in chunks], [(0.0, 1692.441)])
+
+    def test_target_above_cap_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            audio.plan_chunks(100.0, chunk_max_secs=60.0, target_secs=90.0)
+
     def test_single_short_chunk(self) -> None:
         self.assertEqual(len(audio.plan_chunks(100.0)), 1)
 
     def test_equal_plan_has_no_tiny_tail(self) -> None:
-        chunks = audio.plan_chunks(3600.0)
+        chunks = audio.plan_chunks(3600.0, chunk_max_secs=1790.0, target_secs=None)
         self.assertEqual(len(chunks), 3)
         core_ends = [chunks[0]["end"]]
         core_ends.extend(chunk["end"] for chunk in chunks[1:])
@@ -25,7 +52,7 @@ class ChunkPlanTests(unittest.TestCase):
         self.assertTrue(all(c["end"] - c["start"] <= 1790.0 for c in chunks))
 
     def test_overlap_can_require_one_more_chunk(self) -> None:
-        chunks = audio.plan_chunks(3570.0)
+        chunks = audio.plan_chunks(3570.0, chunk_max_secs=1790.0, target_secs=None)
         self.assertEqual(len(chunks), 3)
         self.assertTrue(all(c["end"] - c["start"] <= 1790.0 for c in chunks))
 

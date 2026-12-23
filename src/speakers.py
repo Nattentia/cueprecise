@@ -202,14 +202,32 @@ def _overlap_bounds(
     return float(lo), float(hi)
 
 
-def reconcile_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+def reconcile_chunks(chunks: list[dict[str, Any]],
+                     boundary_plan: dict[tuple[int, int], dict[str, Any]] | None = None
+                     ) -> dict[str, Any]:
+    """청크를 시각순으로 잇는다.
+
+    `boundary_plan` 은 에이전트가 검토한 경계(boundaries.keep_plan)다. 키는
+    (앞 청크 번호, 뒤 청크 번호), 값은 겹침에서 보여 준 단어 번호와 남길 단어 번호.
+    검토한 경계에서는 기계 대조를 하지 않고 에이전트가 고른 단어만 남긴다. 검토가
+    없는 경계는 예전처럼 철자·시각이 같은 단어만 지운다. 화자 정합은 어느 쪽이든
+    겹침 전체로 먼저 한다.
+    """
+    boundary_plan = boundary_plan or {}
     if not chunks:
         raise ValueError("최소 한 개의 chunk transcript가 필요합니다.")
-    ordered = sorted(chunks, key=lambda chunk: int(chunk.get("chunk_index", 0)))
+    # 시각순으로 잇는다. 청크 번호는 이름표일 뿐이다 — 끊긴 청크의 꼬리를 이어
+    # 받는 청크(`continues`)는 나중에 계획돼 번호가 크지만 시각으로는 원래 청크
+    # 바로 뒤에 온다. 번호순이면 겹침 경계를 엉뚱한 청크와 계산한다.
+    ordered = sorted(chunks, key=lambda chunk: (float(chunk.get("chunk_start") or 0.0),
+                                                int(chunk.get("chunk_index", 0))))
     merged: list[dict[str, Any]] = []
     merged_index: Bucket = {}
     reports: list[dict[str, Any]] = []
     duplicates_removed = 0
+    boundary_dropped = 0
+    reviewed_boundaries = 0
+    unreviewed_boundaries = 0
     used_globals: set[str] = set()
 
     for position, chunk in enumerate(ordered):
@@ -223,6 +241,63 @@ def reconcile_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
             "labels": mapping,
         })
 
+        reviewed = None
+        if position > 0:
+            key = (int(ordered[position - 1].get("chunk_index", position - 1)),
+                   int(chunk.get("chunk_index", position)))
+            reviewed = boundary_plan.get(key)
+        if reviewed is not None:
+            # 에이전트가 고른 단어만 남긴다. 앞 청크에서 보여 줬지만 고르지 않은
+            # 단어를 걷어 내고, 뒤 청크는 보여 준 단어 가운데 고른 것만 넣는다.
+            prev_index = key[0]
+            dropped = [w for w in merged
+                       if w.get("_src_chunk") == prev_index
+                       and w.get("_src_i") in reviewed["a_presented"]
+                       and w.get("_src_i") not in reviewed["keep_a"]]
+            if dropped:
+                drop_ids = {id(w) for w in dropped}
+                merged = [w for w in merged if id(w) not in drop_ids]
+                merged_index = {}
+                for w in merged:
+                    _add(merged_index, w)
+            boundary_dropped += len(dropped)
+            this_index = key[1]
+            edits = reviewed.get("edits") or {}
+            by_src: dict[tuple[str, int], dict[str, Any]] = {}
+            for w in merged:
+                if w.get("_src_chunk") == prev_index and w.get("_src_i") in reviewed["keep_a"]:
+                    by_src[("A", w["_src_i"])] = w
+            for i, word in enumerate(words):
+                if i in reviewed["b_presented"] and i not in reviewed["keep_b"]:
+                    boundary_dropped += 1
+                    continue
+                enriched = _enrich(word, mapping)
+                enriched["_src_chunk"], enriched["_src_i"] = this_index, i
+                if i in reviewed["keep_b"]:
+                    by_src[("B", i)] = enriched
+                merged.append(enriched)
+                _add(merged_index, enriched)
+            # 에이전트가 고친 철자. 시각과 화자는 원래 단어 것을 그대로 쓴다.
+            for ref, text in edits.items():
+                side, _, i = ref.partition(":")
+                target = by_src.get((side, int(i)))
+                if target is not None:
+                    target["text"] = text
+                    target["agent"] = "edit"
+            # 에이전트가 넣은 단어. 화자는 이웃 단어 것을 빌린다.
+            for item in reviewed.get("inserts") or []:
+                neighbour = by_src.get(tuple(item.get("speaker_from") or ()), {})
+                inserted = {key_: neighbour.get(key_) for key_ in
+                            ("speaker", "speaker_raw", "speaker_global",
+                             "speaker_status", "speaker_evidence")}
+                inserted["speaker_status"] = inserted["speaker_status"] or "unresolved"
+                inserted.update({"text": item["text"], "start": float(item["start"]),
+                                 "end": float(item["end"]), "agent": "insert"})
+                merged.append(inserted)
+            reviewed_boundaries += 1
+            merged.sort(key=lambda word: (float(word["start"]), float(word["end"])))
+            continue
+
         # 중복 제거는 직전 청크와 겹치는 재전사 구간에서만 한다 (CONTRACT §8).
         # 첫 청크는 비교 대상이 없고, 인접 반복어(더듬음·열거)는 진짜 중복이
         # 아니므로 여기서 지우면 안 된다.
@@ -232,9 +307,12 @@ def reconcile_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
             lo, hi = _overlap_bounds(ordered[position - 1], chunk, words)
             lo -= MAX_TIME_DELTA
             hi += MAX_TIME_DELTA
+            unreviewed_boundaries += 1
 
-        for word in words:
+        this_index = int(chunk.get("chunk_index", position))
+        for i, word in enumerate(words):
             enriched = _enrich(word, mapping)
+            enriched["_src_chunk"], enriched["_src_i"] = this_index, i
             in_overlap = position > 0 and lo <= float(word["start"]) < hi
             if in_overlap and any(
                 _same_word(previous, enriched)
@@ -247,6 +325,9 @@ def reconcile_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
             _add(merged_index, enriched)
         merged.sort(key=lambda word: (float(word["start"]), float(word["end"])))
 
+    for word in merged:
+        word.pop("_src_chunk", None)
+        word.pop("_src_i", None)
     first = ordered[0]
     result = {
         "source": "gemini-chunks-reconciled",
@@ -257,6 +338,9 @@ def reconcile_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
         "speaker_mapping": {
             "chunks": reports,
             "duplicates_removed": duplicates_removed,
+            "boundaries": {"reviewed": reviewed_boundaries,
+                           "unreviewed": unreviewed_boundaries,
+                           "reviewed_words_dropped": boundary_dropped},
         },
     }
     # 청크가 기록한 timestamp 보정 내역은 derived 까지 그대로 들고 간다

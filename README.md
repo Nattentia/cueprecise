@@ -343,6 +343,11 @@ Subtitles (Korean only for now):
 - `cueprecise_subtitle` — return the next subtitle work packet (term review, translation, or checks) and the local viewer link.
 - `cueprecise_set_subtitle` — validate and save the AI client's response, then return the next packet.
 
+Chunk boundaries (registration runs in the background when it needs transcription, so the AI client can work while chunks are transcribed):
+
+- `cueprecise_boundary` — return the next chunk boundary to review: the two transcripts of the shared overlap (A and B, with word ids) and surrounding context. Waits up to `wait_secs` if none is ready yet.
+- `cueprecise_set_boundary` — save the AI client's pick of word ids (in spoken order, no new words), then return the next boundary.
+
 Cleanup:
 
 - `cueprecise_purge` — explicitly remove chunks, source video, derived results, raw material, or all data.
@@ -463,7 +468,8 @@ Common `run` options:
 - `--keep-video` — keep the video after frame extraction
 - `--at` — timestamps, in seconds, at which to extract frames
 - `--max-frames` — maximum number of frames; default 40
-- `--chunk-max-secs` — maximum chunk length; default 1790 seconds
+- `--chunk-target-secs` — base chunk length; leftovers are spread over the chunks instead of becoming a short extra chunk. Default 900 seconds (15 min) for new bundles; existing bundles keep their value
+- `--chunk-max-secs` — maximum chunk length; default 1200 seconds (20 min) for new bundles; existing bundles keep their value. Given alone, chunks are split by this cap only
 - `--overlap-secs` — overlap between chunks; default 10 seconds
 - `--daily-limit`, `--rpm-limit`, `--request-interval` — local Gemini usage limits and
   the minimum gap between calls

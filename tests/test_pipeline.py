@@ -1020,6 +1020,67 @@ class AllowBlockedEmbedCliTests(unittest.TestCase):
         self.assertFalse(captured.get("allow_blocked_embed"))
 
 
+class ChunkCapResolutionTests(unittest.TestCase):
+    """기본 분할 규칙이 바뀌어도 기존 번들은 쓰던 규칙을 이어 쓴다."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bundle = Path(self.tmp.name) / "abcdefghijk"
+        self.bundle.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _job(self, cap, target=None) -> None:
+        config = {"chunk_max_secs": cap, "overlap_secs": 10.0, "language_codes": None}
+        if target is not None:
+            config["chunk_target_secs"] = target
+        (self.bundle / "job.json").write_text(json.dumps({"config": config, "chunks": []}),
+                                              encoding="utf-8")
+
+    def resolve(self, cap=None, target=None):
+        return pipeline._resolve_chunk_plan(self.bundle, cap, target)
+
+    def test_new_bundle_uses_current_defaults(self) -> None:
+        self.assertEqual(self.resolve(), (pipeline.audio.DEFAULT_CHUNK_MAX_SECS,
+                                          pipeline.audio.DEFAULT_CHUNK_TARGET_SECS))
+
+    def test_old_bundle_keeps_its_cap_and_old_rule(self) -> None:
+        self._job(1790.0)
+        self.assertEqual(self.resolve(), (1790.0, None))
+
+    def test_new_style_bundle_keeps_its_target(self) -> None:
+        self._job(1200.0, 900.0)
+        self.assertEqual(self.resolve(), (1200.0, 900.0))
+
+    def test_explicit_cap_alone_means_plain_cap(self) -> None:
+        self._job(1200.0, 900.0)
+        self.assertEqual(self.resolve(cap=900), (900.0, None))
+
+    def test_explicit_target_wins(self) -> None:
+        self.assertEqual(self.resolve(target=600), (pipeline.audio.DEFAULT_CHUNK_MAX_SECS, 600.0))
+
+    def test_broken_job_falls_back_to_defaults(self) -> None:
+        defaults = (pipeline.audio.DEFAULT_CHUNK_MAX_SECS, pipeline.audio.DEFAULT_CHUNK_TARGET_SECS)
+        self._job(None)
+        self.assertEqual(self.resolve(), defaults)
+        (self.bundle / "job.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.resolve(), defaults)
+
+    def test_run_plans_with_the_bundles_own_rule(self) -> None:
+        self._job(1790.0)
+        seen = {}
+
+        def fake_plan(bundle, url, **kwargs):
+            seen.update(kwargs)
+            return {"chunks": []}
+
+        with mock.patch.object(pipeline, "stage_plan", side_effect=fake_plan):
+            pipeline.run("https://www.youtube.com/watch?v=abcdefghijk",
+                         bundle_root=Path(self.tmp.name), stages=("plan",))
+        self.assertEqual((seen["chunk_max_secs"], seen["chunk_target_secs"]), (1790.0, None))
+
+
 if __name__ == "__main__":
     unittest.main()
 

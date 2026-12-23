@@ -12,6 +12,13 @@ owner: claude
   cueprecise_purge        derived 재생성 및 명시적 영상 자료 삭제
   cueprecise_subtitle       번역 자막 작업 패킷 조회 (CONTRACT.md 16절)
   cueprecise_set_subtitle   번역 자막 응답 검증·저장, 다음 패킷 반환
+  cueprecise_boundary       청크 경계(겹침 구간) 검토 패킷 조회
+  cueprecise_set_boundary   경계 검토 결과 검증·저장, 다음 패킷 반환
+
+전사가 필요한 등록은 백그라운드 스레드에서 돈다. 도구 호출 하나는 요청 하나에
+응답 하나라서, 등록이 전사 내내 응답을 붙잡고 있으면 에이전트가 그 사이에 아무것도
+못 한다. 바로 응답하고 돌려 두면, 에이전트는 청크가 하나씩 끝날 때마다 준비된
+경계를 합칠 수 있다.
 
 의존성 없이 stdlib 만으로 MCP stdio 프로토콜을 구현한다. 외부 패키지를
 새로 들이지 않는다는 합의서 7절 제약을 지키기 위해서다.
@@ -25,11 +32,15 @@ import argparse
 import json
 import os
 import sys
+import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import boundaries
 import context
 import chapters
 import locking
@@ -93,23 +104,222 @@ def _fmt(seconds: float) -> str:
 
 # ------------------------------------------------------------------------ tools
 
+# ------------------------------------------------------------ background runs
+
+BOUNDARY_WAIT_SECS = 300.0
+"""전사가 끝난 뒤 남은 경계 검토를 기다리는 상한. 에이전트가 이번 등록에서 경계
+검토를 시작했을 때만 기다린다. 아무도 검토하지 않으면 기다리지 않고 바로 잇는다."""
+BOUNDARY_POLL_SECS = 1.0
+BOUNDARY_LONG_POLL_SECS = 45.0
+BOUNDARY_LONG_POLL_MAX = 110.0
+REFRESH_STAGES = ("assemble", "merge", "chapters", "index")
+"""경계 결정을 반영할 때 다시 도는 단계. 모두 Gemini 호출이 없다."""
+
+_RUNS: dict[str, dict[str, Any]] = {}
+_RUNS_LOCK = threading.Lock()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _run_key(bundle: Path) -> str:
+    return str(bundle.resolve())
+
+
+def _active_run(bundle: Path) -> dict[str, Any] | None:
+    with _RUNS_LOCK:
+        state = _RUNS.get(_run_key(bundle))
+    if state and state["thread"].is_alive():
+        return state
+    return None
+
+
+def _run_view(bundle: Path) -> dict[str, Any] | None:
+    with _RUNS_LOCK:
+        state = _RUNS.get(_run_key(bundle))
+    if state is None:
+        return None
+    return {k: v for k, v in state.items() if k != "thread"}
+
+
+def join_runs(timeout: float = 30.0) -> None:
+    """백그라운드 등록이 끝나기를 기다린다. 테스트와 종료 정리용이다."""
+    with _RUNS_LOCK:
+        threads = [s["thread"] for s in _RUNS.values()]
+    for thread in threads:
+        thread.join(timeout)
+
+
+def _await_boundaries(bundle: Path, state: dict[str, Any]) -> None:
+    """assemble 직전. 에이전트가 검토 중이면 남은 경계를 잠시 기다린다."""
+    try:
+        if not state.get("engaged"):
+            return
+        state["stage"] = "awaiting_boundaries"
+        deadline = time.monotonic() + BOUNDARY_WAIT_SECS
+        while time.monotonic() < deadline:
+            job = pipeline._load_job(bundle)
+            progress = boundaries.overview(bundle, job)
+            if progress["ready"] == 0 and progress["waiting"] == 0:
+                return
+            time.sleep(BOUNDARY_POLL_SECS)
+        state["boundary_wait_timed_out"] = True
+    finally:
+        state["stage"] = "assembling"
+        state["assembled"] = True
+
+
+def _start_background(bundle_root: Path, bundle: Path, *, url: str,
+                      stages: tuple[str, ...], codes: list[str] | None,
+                      api_key: str | None, allow_blocked_embed: bool) -> dict[str, Any]:
+    state: dict[str, Any] = {"state": "running", "stage": "transcribing",
+                             "started_at": _now(), "finished_at": None,
+                             "engaged": False, "assembled": False,
+                             "reassemble": False, "error": None, "summary": None}
+
+    def worker() -> None:
+        try:
+            state["summary"] = pipeline.run(
+                url, bundle_root=bundle_root, stages=stages, language_codes=codes,
+                api_key=api_key, allow_blocked_embed=allow_blocked_embed,
+                before_assemble=lambda b: _await_boundaries(b, state))
+            while True:
+                # assemble 이 지난 뒤 들어온 경계 결정을 반영한다. 그 사이에 또 들어오면
+                # 한 번 더. 끝낼 때는 잠금 아래서 표시해, 이후 결정은 set_boundary 가 맡는다.
+                with _RUNS_LOCK:
+                    if not state.get("reassemble"):
+                        state["closing"] = True
+                        break
+                    state["reassemble"] = False
+                pipeline.run(url, bundle_root=bundle_root, stages=REFRESH_STAGES,
+                             api_key=api_key)
+            state["state"] = "done"
+        except Exception as error:  # 스레드 밖으로는 못 올린다. 상태로 남긴다.
+            state["state"] = "failed"
+            state["error"] = configuration.mask_secrets(str(error), api_key)
+        finally:
+            with _RUNS_LOCK:
+                state["closing"] = True
+            state["stage"] = None
+            state["finished_at"] = _now()
+
+    thread = threading.Thread(target=worker, name="cueprecise-register:" + bundle.name,
+                              daemon=True)
+    state["thread"] = thread
+    with _RUNS_LOCK:
+        _RUNS[_run_key(bundle)] = state
+    thread.start()
+    return state
+
+
 def tool_register(bundle_root: Path, *, url: str, stages: list[str] | None = None,
                   language: str | None = None,
                   api_key: str | None = None,
-                  allow_blocked_embed: bool = False) -> dict[str, Any]:
+                  allow_blocked_embed: bool = False,
+                  wait: bool = False) -> dict[str, Any]:
     codes = [s.strip() for s in language.split(",") if s.strip()] if language else None
     selected = pipeline.resolve_stages(stages)
-    return pipeline.run(url, bundle_root=bundle_root, stages=selected,
-                        language_codes=codes, api_key=api_key,
-                        allow_blocked_embed=allow_blocked_embed)
+    video_id = pipeline.video_id_from_url(url)
+    bundle = pipeline.bundle_path(bundle_root, video_id)
+    active = _active_run(bundle)
+    if active is not None:
+        return {"video_id": video_id, "background": True, "already_running": True,
+                "run": _run_view(bundle),
+                "next": "이미 도는 중이다. cueprecise_boundary 로 준비된 경계를 합치고, "
+                        "진행은 cueprecise_status 로 본다."}
+    if wait or "transcribe" not in selected:
+        return pipeline.run(url, bundle_root=bundle_root, stages=selected,
+                            language_codes=codes, api_key=api_key,
+                            allow_blocked_embed=allow_blocked_embed)
+    _start_background(bundle_root, bundle, url=url, stages=selected, codes=codes,
+                      api_key=api_key, allow_blocked_embed=allow_blocked_embed)
+    return {"video_id": video_id, "background": True, "run": _run_view(bundle),
+            "next": "전사를 백그라운드로 시작했다. 지금 cueprecise_boundary 를 불러, 이웃한 두 "
+                    "청크가 끝날 때마다 생기는 경계를 합친다(전사가 도는 사이에 하면 기다리는 "
+                    "시간이 준다). 준비된 경계가 없으면 그 도구가 잠시 기다렸다가 돌려준다. "
+                    "경계가 다 끝나면 assemble 이후 단계가 이어 돈다. 진행은 cueprecise_status."}
+
+
+def _job_or_error(bundle: Path) -> dict[str, Any]:
+    if not (bundle / "job.json").exists():
+        raise ToolError("job.json 이 없습니다. cueprecise_register 를 먼저 부르세요.")
+    return pipeline._load_job(bundle)
+
+
+def tool_boundary(bundle_root: Path, *, video_id: str,
+                  wait_secs: float = BOUNDARY_LONG_POLL_SECS) -> dict[str, Any]:
+    """다음에 합칠 경계를 돌려준다. 없으면 생길 때까지 잠시 기다린다."""
+    bundle = pipeline.bundle_path(bundle_root, video_id)
+    active = _active_run(bundle)
+    if active is not None:
+        active["engaged"] = True
+    deadline = time.monotonic() + max(0.0, min(float(wait_secs), BOUNDARY_LONG_POLL_MAX))
+    while True:
+        job = _job_or_error(bundle)
+        packet = boundaries.next_packet(bundle, job)
+        progress = boundaries.overview(bundle, job)
+        running = _active_run(bundle) is not None
+        if packet is not None:
+            return {"packet": packet, "instructions": boundaries.INSTRUCTIONS,
+                    "progress": progress, "run": _run_view(bundle),
+                    "reply_with": "cueprecise_set_boundary(video_id, boundary_id, "
+                                  "fingerprint, pick)"}
+        if not running or progress["waiting"] == 0 or time.monotonic() >= deadline:
+            if progress["waiting"] and running:
+                note = "아직 전사 중인 청크가 있다. 잠시 뒤 다시 부른다."
+            elif progress["ready"] == 0 and progress["waiting"] == 0:
+                note = "합칠 경계가 없다."
+            else:
+                note = "전사가 멈췄다. cueprecise_status 로 확인한다."
+            return {"packet": None, "progress": progress, "run": _run_view(bundle),
+                    "note": note}
+        time.sleep(BOUNDARY_POLL_SECS)
+
+
+def tool_set_boundary(bundle_root: Path, *, video_id: str, boundary_id: str,
+                      fingerprint: str, pick: str) -> dict[str, Any]:
+    bundle = pipeline.bundle_path(bundle_root, video_id)
+    job = _job_or_error(bundle)
+    try:
+        decision = boundaries.apply(bundle, job, bid=boundary_id,
+                                    fingerprint=fingerprint, pick=pick)
+    except boundaries.BoundaryError as error:
+        raise ToolError(str(error)) from error
+    progress = boundaries.overview(bundle, job)
+    reply: dict[str, Any] = {"saved": boundary_id, "text": decision["text"],
+                             "progress": progress}
+    active = _active_run(bundle)
+    deferred = False
+    if active is not None:
+        with _RUNS_LOCK:
+            active["engaged"] = True
+            if not active.get("closing"):
+                if active.get("assembled"):
+                    active["reassemble"] = True  # 등록이 끝날 때 반영한다.
+                deferred = True
+    if not deferred and (progress["ready"] == 0 and progress["waiting"] == 0
+          and (bundle / "derived" / "transcript.json").exists()):
+        # 등록이 이미 끝났다. 결정을 반영해 transcript 와 색인을 다시 만든다.
+        url = (job.get("input") or {}).get("source") or video_id
+        pipeline.run(url, bundle_root=bundle_root, stages=REFRESH_STAGES)
+        reply["reassembled"] = True
+    following = boundaries.next_packet(bundle, job)
+    if following is not None:
+        reply["next"] = {"packet": following, "instructions": boundaries.INSTRUCTIONS}
+    return reply
 
 
 def tool_status(bundle_root: Path, *, video_id: str, api_key: str | None = None,
                 daily_limit: int = pipeline.DEFAULT_DAILY_LIMIT) -> dict[str, Any]:
     bundle = pipeline.bundle_path(bundle_root, video_id)
     ledger = Path(bundle_root) / "usage.json"
-    return pipeline.status(bundle, ledger=ledger if api_key else None,
+    info = pipeline.status(bundle, ledger=ledger if api_key else None,
                            api_key=api_key, daily_limit=daily_limit)
+    run = _run_view(bundle)
+    if run is not None:
+        info["run"] = run
+    return info
 
 
 def tool_outline(bundle_root: Path, *, video_id: str,
@@ -348,7 +558,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cueprecise_register",
         "description": "YouTube 영상을 등록하고 분석 파이프라인을 실행한다. "
-                       "stages 를 주면 일부 단계만 재실행한다. 전사를 했으면 결과의 "
+                       "stages 를 주면 일부 단계만 재실행한다. 전사가 필요하면 백그라운드로 "
+                       "돌리고 바로 응답한다 — 그 뒤 cueprecise_boundary 로 청크 경계를 합친다. "
+                       "전사를 했으면 결과의 "
                        "usage 에 오늘의 Gemini 요청 사용량(로컬 추정)이 실린다. "
                        "usage.warning 이 있을 때만 그 내용을 사용자에게 알리고, "
                        "없으면 사용량을 언급하지 않아도 된다. coverage.warning 이 "
@@ -371,8 +583,44 @@ TOOLS: list[dict[str, Any]] = [
                                    "영상은 등록 자체를 하지 않는다(Gemini·다운로드 0). "
                                    "뷰어 재생 없이 분석·정리만 원하면 true로 강제한다.",
                 },
+                "wait": {"type": "boolean",
+                         "description": "true 면 끝날 때까지 기다렸다가 응답한다. 기본 false — "
+                                        "전사가 필요하면 백그라운드로 돌리고 바로 응답한다."},
             },
             "required": ["url"],
+        },
+    },
+    {
+        "name": "cueprecise_boundary",
+        "description": "청크 경계 검토 패킷을 받는다. 이웃한 두 청크는 같은 오디오 구간(앞 청크의 "
+                       "끝, 뒤 청크의 처음)을 각자 받아적고, 청크 가장자리라 서로 갈린다. A·B 두 "
+                       "전사와 앞뒤 문맥을 읽고 실제로 말한 내용을 한 번씩 담도록 단어를 골라 "
+                       "cueprecise_set_boundary 로 보낸다. 등록 직후부터 부르면 전사가 도는 "
+                       "사이에 처리된다. 준비된 경계가 없으면 wait_secs 까지 기다린다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "string"},
+                "wait_secs": {"type": "number",
+                              "description": "준비된 경계가 생길 때까지 기다릴 초. 기본 45, 최대 110"},
+            },
+            "required": ["video_id"],
+        },
+    },
+    {
+        "name": "cueprecise_set_boundary",
+        "description": "cueprecise_boundary 패킷의 응답을 저장한다. pick 은 A0·B3 같은 단어 id 를 "
+                       "말한 순서대로 공백으로 이은 것이다. 새 단어를 지어내지 않는다. 다음 패킷이 "
+                       "있으면 함께 돌려준다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "string"},
+                "boundary_id": {"type": "string"},
+                "fingerprint": {"type": "string"},
+                "pick": {"type": "string"},
+            },
+            "required": ["video_id", "boundary_id", "fingerprint", "pick"],
         },
     },
     {
@@ -618,7 +866,17 @@ def dispatch(name: str, arguments: dict[str, Any], *, bundle_root: Path,
         return tool_register(bundle_root, url=arguments["url"],
                              stages=arguments.get("stages"),
                              language=arguments.get("language"), api_key=api_key,
-                             allow_blocked_embed=bool(arguments.get("allow_blocked_embed", False)))
+                             allow_blocked_embed=bool(arguments.get("allow_blocked_embed", False)),
+                             wait=bool(arguments.get("wait", False)))
+    if name == "cueprecise_boundary":
+        return tool_boundary(bundle_root, video_id=arguments["video_id"],
+                             wait_secs=float(arguments.get("wait_secs",
+                                                           BOUNDARY_LONG_POLL_SECS)))
+    if name == "cueprecise_set_boundary":
+        return tool_set_boundary(bundle_root, video_id=arguments["video_id"],
+                                 boundary_id=arguments["boundary_id"],
+                                 fingerprint=arguments["fingerprint"],
+                                 pick=arguments["pick"])
     if name == "cueprecise_status":
         return tool_status(bundle_root, video_id=arguments["video_id"], api_key=api_key)
     if name == "cueprecise_outline":
