@@ -293,7 +293,7 @@ def _ocr_windows(paths: list[Path], language: str | None
             completed = subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                  "-EncodedCommand", encoded],
-                capture_output=True, timeout=timeout)
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if completed.returncode != 0 or not output_path.exists():
@@ -424,7 +424,7 @@ def extract_frames(source_video: Path, bundle: Path,
                        "-ss", "%.3f" % timestamp, "-i", str(source_video),
                        "-frames:v", "1", "-q:v", "3", str(target)]
             try:
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
             except FileNotFoundError:
                 return []
             if result.returncode != 0 or not target.exists():

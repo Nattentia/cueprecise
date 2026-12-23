@@ -228,7 +228,7 @@ def _download(url: str, fmt: str, raw: Path, stem: str,
         result = subprocess.run(
             [*runtime.command("yt-dlp"), "--no-playlist", "-f", fmt,
              "-o", str(staging / stem) + ".%(ext)s", url],
-            capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
         )
         files = [path for path in staging.iterdir() if path.is_file()]
         if result.returncode != 0 or not files:
@@ -251,7 +251,7 @@ def _has_video_stream(path: Path) -> bool:
         result = subprocess.run(
             [runtime.tool("ffprobe"), "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
         )
     except FileNotFoundError:
         # ffprobe 가 없으면 확장자로 짐작한다. 정확도가 낮지만 여기서 멈추는
@@ -310,7 +310,7 @@ def _fetch_metadata(url: str, raw: Path) -> Path | None:
     try:
         result = subprocess.run(
             [*runtime.command("yt-dlp"), "--no-playlist", "--skip-download", "--dump-json", url],
-            capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
         )
     except FileNotFoundError:
         return None
@@ -421,7 +421,7 @@ def _fetch_sources(url: str, raw: Path, *, want_video: bool,
         # 메타데이터는 같은 호출에 얹는다. 왕복이 늘지 않는다.
         command += ["--write-info-json"]
         command += ["-o", str(staging / "media") + ".%(format_id)s.%(ext)s", url]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
         media: list[Path] = []
         caption_candidates: list[Path] = []

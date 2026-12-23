@@ -68,7 +68,7 @@ def silent_spans(source: Path | None, start: float, end: float
                "-t", f"{end - start:.3f}", "-vn", "-i", str(source),
                "-af", f"silencedetect=n={SILENCE_NOISE_DB}dB:d=1", "-f", "null", "-"]
     try:
-        result = subprocess.run(command, capture_output=True, text=True,
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=600)
     except (OSError, subprocess.SubprocessError):
         return None

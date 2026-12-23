@@ -55,7 +55,7 @@ def probe_duration(path: Path) -> float:
         runtime.tool("ffprobe"), "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ]
-    result = subprocess.run(command, check=True, capture_output=True, text=True)
+    result = subprocess.run(command, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     try:
         duration = float(result.stdout.strip())
     except ValueError as error:
@@ -137,7 +137,7 @@ def extract_chunks(input_path: Path, bundle_root: Path, chunks: list[dict[str, A
             "-i", str(input_path), "-t", str(duration), "-vn", "-ac", "1",
             "-ar", "16000", "-b:a", "64k", str(output),
         ]
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
