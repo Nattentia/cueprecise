@@ -44,11 +44,13 @@ import fetch_youtube
 import locking
 import merge as merge_mod
 import render as render_mod
+import boundaries
 import speakers
 import transcribe as transcribe_mod
 import usage
 import visual
 import configuration
+import transcript_coverage as coverage
 import runtime
 
 # transcribe 임포트는 SDK 를 요구하지 않는다. google-genai 는 실제 호출 경로
@@ -153,7 +155,7 @@ def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    locking.replace_file(tmp, path)
 
 
 def _read_json(path: Path) -> Any:
@@ -597,9 +599,52 @@ def _plan_config(job: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
+def _resolve_chunk_plan(bundle: Path, requested_max: float | None,
+                        requested_target: float | None) -> tuple[float, float | None]:
+    """청크 상한과 기준 길이를 정한다. 명시한 값이 가장 우선이다.
+
+    명시하지 않았으면 이 번들이 이미 쓴 값을 이어 쓴다. 기본값이 바뀌어도 기존
+    번들의 계획이 그대로여야, 재등록이 끝난 전사를 처음부터 다시 사지 않는다
+    (`stage_plan` 은 설정이 다르면 계획을 새로 세운다). 옛 번들에는 기준 길이가
+    없으니 None, 곧 옛 분할 규칙이다. 계획이 없는 새 번들만 현재 기본값을 쓴다.
+
+    상한만 명시하면 그 상한 하나로 나눈다(기준 길이 없음). 예전부터 있던
+    `--chunk-max-secs` 의 뜻을 바꾸지 않기 위해서다.
+    """
+    previous: dict[str, Any] | None = None
+    job_path = bundle / "job.json"
+    if job_path.exists():
+        try:
+            config = _read_json(job_path).get("config", {})
+        except (OSError, ValueError):
+            config = None
+        cap = config.get("chunk_max_secs") if isinstance(config, dict) else None
+        if isinstance(cap, (int, float)) and cap > 0:
+            previous = config
+
+    if requested_max is not None:
+        chunk_max = float(requested_max)
+    elif previous is not None:
+        chunk_max = float(previous["chunk_max_secs"])
+    else:
+        chunk_max = audio.DEFAULT_CHUNK_MAX_SECS
+
+    if requested_target is not None:
+        target: float | None = float(requested_target)
+    elif requested_max is not None:
+        target = None
+    elif previous is not None:
+        value = previous.get("chunk_target_secs")
+        target = float(value) if isinstance(value, (int, float)) and value > 0 else None
+    else:
+        target = audio.DEFAULT_CHUNK_TARGET_SECS
+    return chunk_max, target
+
+
 def stage_plan(bundle: Path, url: str, *, chunk_max_secs: float, overlap_secs: float,
                language_codes: list[str] | None,
-               force: bool = False) -> dict[str, Any]:
+               force: bool = False,
+               chunk_target_secs: float | None = None) -> dict[str, Any]:
     """청크 계획과 분할. Gemini 호출 없음."""
     job_path = bundle / "job.json"
     source = audio.source_audio(bundle)
@@ -608,6 +653,8 @@ def stage_plan(bundle: Path, url: str, *, chunk_max_secs: float, overlap_secs: f
 
     config = {"chunk_max_secs": chunk_max_secs, "overlap_secs": overlap_secs,
               "language_codes": language_codes}
+    if chunk_target_secs is not None:
+        config["chunk_target_secs"] = chunk_target_secs
 
     if job_path.exists() and not force:
         job = _read_json(job_path)
@@ -630,7 +677,7 @@ def stage_plan(bundle: Path, url: str, *, chunk_max_secs: float, overlap_secs: f
     job = audio.create_job(
         source, bundle, bundle.name, url,
         chunk_max_secs=chunk_max_secs, overlap_secs=overlap_secs,
-        language_codes=language_codes,
+        language_codes=language_codes, chunk_target_secs=chunk_target_secs,
     )
     carried = _carry_chunk_progress(previous, job, bundle)
     if carried:
@@ -1022,11 +1069,194 @@ def _is_daily_quota_error(error: BaseException) -> bool:
     return False
 
 
+# 덮임 검증과 이어 받기 ------------------------------------------------------
+#
+# "API 가 완료라고 했다"는 완료의 근거가 아니다 (transcript_coverage docstring).
+# 청크는 소리가 나는 구간을 단어가 덮었을 때만 완료다. 빠진 구멍이 있으면 실패로
+# 버리지 않는다 — 첫 구멍 앞까지는 정상 결과로 두고, **구멍부터 청크 끝까지**를
+# 새 청크로 계획에 끼워 같은 실행 안에서 이어 받는다. 구멍 뒤의 단어는 이어 받는
+# 청크가 다시 받으므로 버린다. 그래야 청크들이 시각순 사슬로 남아 기존 겹침 병합
+# (`speakers.reconcile_chunks`)을 그대로 쓴다. 이어 받은 청크는 `continues` 로
+# 원래 청크를, `for_hole` 로 물어본 구멍을 가리킨다.
+
+
+def _empty_tail_tolerant(chunk: dict[str, Any], produce) -> dict[str, Any]:
+    """이어 받기 청크에서만 "단어 0개"를 정상 결과로 받아들인다.
+
+    판정은 `_apply_coverage` 가 한다(같은 구멍을 두 번 물은 것이 된다). 원래
+    청크의 빈 응답은 여전히 실패이므로 그대로 올려 보내 호출자의 복구 안내를 탄다.
+    """
+    try:
+        return produce()
+    except transcribe_mod.EmptyTranscriptionError:
+        if chunk.get("continues") is None:
+            raise
+        return {"source": "gemini", "model": transcribe_mod.MODEL, "language_codes": None,
+                "video_id": None, "words": []}
+
+
+def _final_status(job: dict[str, Any]) -> str:
+    """덮지 못한 구간이 남았으면 완료라고 하지 않는다 (CONTRACT §6)."""
+    return "partial" if job.get("coverage_gaps") else "complete"
+
+
+def _record_gap(job: dict[str, Any], chunk: dict[str, Any], hole: dict[str, Any],
+                problem: str) -> None:
+    job.setdefault("coverage_gaps", []).append(
+        {"chunk_index": chunk["index"], "start": hole["start"], "end": hole["end"],
+         "sound_secs": hole["sound_secs"], "unresolved": problem})
+    _log("  경고: 청크 %d 의 %.1f~%.1f초(소리 %.0f초)에 단어가 없는데 메우지 못한다 — %s"
+         % (chunk["index"], hole["start"], hole["end"], hole["sound_secs"], problem))
+
+
+def _attach_continuation(bundle: Path, job: dict[str, Any], parent: dict[str, Any],
+                         hole: dict[str, Any]) -> dict[str, Any] | None:
+    """`hole` 부터 `parent` 끝까지를 새 청크로 계획한다. 못 하면 gap 으로 남긴다."""
+    overlap = float(job.get("config", {}).get("overlap_secs") or audio.DEFAULT_OVERLAP_SECS)
+    start = max(float(parent["start"]), float(hole["start"]) - overlap)
+    end = float(parent["end"])
+    root = int(parent.get("continues", parent["index"]))
+    problem = None
+    if end - start < coverage.MIN_CONTINUATION_SECS:
+        problem = "남은 구간이 %.0f초로 너무 짧다" % (end - start)
+    elif sum(1 for c in job["chunks"] if c.get("continues") == root) >= coverage.MAX_CONTINUATIONS:
+        problem = "이어 받기 상한(%d회)에 도달했다" % coverage.MAX_CONTINUATIONS
+    source = audio.source_audio(bundle)
+    if problem is None and source is None:
+        problem = "원본 오디오가 없어 구간을 잘라 낼 수 없다"
+    if problem is not None:
+        _record_gap(job, parent, hole, problem)
+        return None
+    index = max(int(chunk["index"]) for chunk in job["chunks"]) + 1
+    chunk = {
+        "index": index,
+        "start": round(start, 6),
+        "end": round(end, 6),
+        "path": f"raw/audio/chunk-{index:03d}.mp3",
+        "status": "planned",
+        "attempts": 0,
+        "transcript_path": f"raw/transcripts/chunk-{index:03d}.json",
+        "error": None,
+        "continues": root,
+        "for_hole": [hole["start"], hole["end"]],
+    }
+    audio.extract_chunks(source, bundle, [chunk])
+    job["chunks"].append(chunk)
+    job["chunks"].sort(key=lambda item: (float(item["start"]), int(item["index"])))
+    _log("  청크 %d: %.1f~%.1f초에 소리(%.0f초)는 있는데 단어가 없다. %.1f~%.1f초를 "
+         "청크 %d 로 이어 받는다" % (parent["index"], hole["start"], hole["end"],
+                                   hole["sound_secs"], start, end, index))
+    return chunk
+
+
+def _chunk_silences(bundle: Path, chunk: dict[str, Any]
+                    ) -> tuple[list[tuple[float, float]] | None, list[tuple[float, float]] | None]:
+    """청크 구간의 무음(절대, 청크 로컬). 원본 오디오가 없으면 (None, None).
+
+    전사 검증의 근거는 이것 하나다: 응답 안 덩어리 고르기(`transcribe._split_misplaced`)
+    와 덮임 판정(`transcript_coverage`)이 같은 측정을 쓴다.
+    """
+    start = float(chunk["start"])
+    spans = coverage.silent_spans(audio.source_audio(bundle), start, float(chunk["end"]))
+    if spans is None:
+        return None, None
+    return spans, [(a - start, b - start) for a, b in spans]
+
+
+def _apply_coverage(bundle: Path, job: dict[str, Any], chunk: dict[str, Any],
+                    result: dict[str, Any], caption_cues: list[dict[str, Any]],
+                    silences: list[tuple[float, float]] | None
+                    ) -> dict[str, Any] | None:
+    """절대 시각 `result` 의 덮임을 판정해 기록한다. 이어 받을 청크를 돌려준다.
+
+    빠진 구멍이 있으면 transcript 를 첫 구멍에서 자른다: 구멍 뒤 단어를 덜어 내고
+    `chunk_end` 를 구멍 시작으로 고친다. 청크 병합은 `chunk_end` 를 다음 청크와의
+    겹침 경계로 쓰므로, 요청 구간 끝을 그대로 두면 덮지도 않은 구간을 겹침으로
+    오해한다.
+
+    같은 구멍을 이미 이어 받기로 물었는데 또 비었으면(`for_hole` 과 겹침) 더 묻지
+    않는다. 같은 답이 또 올 것이기 때문이다. 그렇다고 완료로 숨기지도 않는다 —
+    말 없는 음악인지 빠진 말인지 가릴 근거가 없으니 `coverage_gaps` 로 남겨 사람이
+    본다.
+    """
+    start, end = float(chunk["start"]), float(chunk["end"])
+    report = coverage.assess(result["words"], chunk_start=start, chunk_end=end,
+                             silences=silences, captions=caption_cues)
+    result["coverage"] = report
+    if report["verdict"] != "missing":
+        return None
+    root = int(chunk.get("continues", chunk["index"]))
+    asked = [c["for_hole"] for c in job["chunks"]
+             if c.get("continues") == root and c.get("for_hole")]
+
+    def was_asked(hole: dict[str, Any]) -> bool:
+        # 물어본 구멍 시작에서 거의 못 나아간 구멍이다. 조금이라도 메웠다면
+        # (MIN_PROGRESS_SECS 이상) 남은 부분은 새 구멍이다.
+        return any(hole["start"] < a + coverage.MIN_PROGRESS_SECS and hole["end"] > a
+                   for a, _b in asked)
+
+    fresh = None
+    for hole in report["missing"]:
+        if not was_asked(hole):
+            fresh = hole
+            break
+        _record_gap(job, chunk, hole,
+                    "두 번 물어도 단어가 없다(말 없는 음악·소음일 수도 있다)")
+    if fresh is None:
+        return None
+    cut = float(fresh["start"])
+    kept = [word for word in result["words"] if float(word["start"]) < cut]
+    report["cut_at"] = round(cut, 3)
+    report["dropped_after_cut"] = len(result["words"]) - len(kept)
+    result["words"] = kept
+    result["chunk_end"] = round(cut, 3)
+    return _attach_continuation(bundle, job, chunk, fresh)
+
+
+def _audit_completed_coverage(bundle: Path, job: dict[str, Any], langs: str,
+                              caption_cues: list[dict[str, Any]]) -> bool:
+    """덮임 판정이 없던 시절에 완료된 청크를 다시 확인한다. Gemini 호출 없음.
+
+    저장된 응답 원문을 그대로 다시 읽을 수 있으면 청크를 다시 대기열에 넣는다 —
+    본 경로가 호출 없이 다시 파싱하면서(망가진 꼬리 제거 포함) 판정한다. 원문을
+    못 쓰면 저장된 transcript 로 판정만 한다. 무엇이든 바뀌었으면 True.
+    """
+    changed = False
+    for chunk in list(job["chunks"]):
+        path = bundle / chunk["transcript_path"]
+        if chunk.get("status") != "complete" or not path.exists():
+            continue
+        try:
+            transcript = _read_json(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if "coverage" in transcript:
+            continue
+        if _reusable_raw(bundle, job, chunk, langs) is not None:
+            chunk["status"] = "planned"
+            changed = True
+            continue
+        _apply_coverage(bundle, job, chunk, transcript, caption_cues,
+                        _chunk_silences(bundle, chunk)[0])
+        _write_json(path, transcript)
+        changed = True
+    return changed
+
+
 def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key: str,
                      daily_limit: int, rpm_limit: int | None,
                      request_interval: float, free_mode: bool = True,
                      transcriber=None, force: bool = False) -> dict[str, Any]:
-    """청크별 Gemini 전사. 완료 청크도, 응답 원문이 남은 청크도 재호출하지 않는다."""
+    """청크별 Gemini 전사. 완료 청크도, 응답 원문이 남은 청크도 재호출하지 않는다.
+
+    완료는 응답 상태가 아니라 덮임으로 판정한다. 끊긴 청크는 남은 꼬리를 새
+    청크로 이어 받는다 (`_apply_coverage`).
+    """
+    caption_cues, captions_language = _captions_evidence(bundle)
+    codes = job["config"]["language_codes"]
+    langs = ",".join(codes) if codes else "auto"
+    if _audit_completed_coverage(bundle, job, langs, caption_cues):
+        _save_job(bundle, job)
     pending = _pending_chunks(job, bundle)
     if not pending:
         if force:
@@ -1036,14 +1266,11 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
                  "정말 다시 받아쓰려면 plan 을 함께 돌려라 "
                  "(--stages plan,transcribe --force). 청크마다 Gemini 를 부른다.")
         _log("  전사 완료된 청크만 있음, 호출 없음")
-        job["status"] = "complete"
+        job["status"] = _final_status(job)
         _save_job(bundle, job)
         _release_chunks(bundle, job)
         return job
 
-    caption_cues, captions_language = _captions_evidence(bundle)
-    codes = job["config"]["language_codes"]
-    langs = ",".join(codes) if codes else "auto"
     metadata_script = _metadata_script(bundle)
 
     # 근거가 하나도 없으면 이 실행은 번역문을 잡지 못한다. 조용히 넘어가면
@@ -1077,10 +1304,12 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
         chunk_mp3 = bundle / chunk["path"]
         raw_path = _raw_path(bundle, chunk)
         stored = reusable.get(chunk["index"])
+        silences_abs, silences_local = _chunk_silences(bundle, chunk)
 
         if stored is not None:
             try:
-                result = transcribe_mod.from_raw(stored)
+                result = _empty_tail_tolerant(
+                    chunk, lambda: transcribe_mod.from_raw(stored, silences=silences_local))
             except Exception as error:
                 safe_error = configuration.mask_secrets(str(error), api_key)
                 chunk["status"] = "failed"
@@ -1104,6 +1333,11 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
                 if delay > 0:
                     _log("  분당 한도가 차 %.0f초 기다린다" % delay)
                     time.sleep(delay)
+            if calls_made >= len(to_call):
+                # 실행 중에 계획에 들어온 이어 받기 청크다. 처음 사전 점검은 이
+                # 호출을 세지 않았으므로 한 번 더 점검한다.
+                usage.preflight(ledger, api_key, 1, daily_limit=daily_limit,
+                                rpm_limit=rpm_limit, free_mode=free_mode)
             chunk["attempts"] += 1
             chunk["status"] = "running"
             _save_job(bundle, job)  # 요청 직전 checkpoint
@@ -1113,11 +1347,12 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
                 usage.record_attempt(ledger, api_key, count=count)
 
             try:
-                result = (transcriber(str(chunk_mp3), langs) if transcriber is not None
-                          else transcribe_mod.transcribe(
-                              str(chunk_mp3), langs, raw_path=raw_path,
-                              meta=_raw_meta(job, chunk, langs), api_key=api_key,
-                              on_extra_requests=_count_extra))
+                result = _empty_tail_tolerant(chunk, lambda: (
+                    transcriber(str(chunk_mp3), langs) if transcriber is not None
+                    else transcribe_mod.transcribe(
+                        str(chunk_mp3), langs, raw_path=raw_path,
+                        meta=_raw_meta(job, chunk, langs), api_key=api_key,
+                        on_extra_requests=_count_extra, silences=silences_local)))
             except Exception as error:
                 safe_error = configuration.mask_secrets(str(error), api_key)
                 chunk["status"] = "failed"
@@ -1178,6 +1413,12 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
             "chunk_start": chunk["start"],
             "chunk_end": chunk["end"],
         })
+        if chunk.get("continues") is not None:
+            result["continues"] = chunk["continues"]
+        continuation = _apply_coverage(bundle, job, chunk, result, caption_cues,
+                                       silences_abs)
+        if continuation is not None:
+            pending.append(continuation)
         _write_json(bundle / chunk["transcript_path"], result)
         chunk["status"] = "complete"
         chunk["error"] = None
@@ -1187,7 +1428,7 @@ def stage_transcribe(bundle: Path, job: dict[str, Any], *, ledger: Path, api_key
              % (chunk["index"], len(result["words"]),
                 (", timestamp 보정 %d" % repairs) if repairs else ""))
 
-    job["status"] = "complete"
+    job["status"] = _final_status(job)
     _save_job(bundle, job)
     _release_chunks(bundle, job)
     return job
@@ -1229,7 +1470,8 @@ def stage_assemble(bundle: Path, job: dict[str, Any]) -> dict[str, Any]:
 
     # reconcile_chunks 가 transcript.json 형태를 그대로 돌려준다.
     # video_id 만 job 기준으로 확정한다.
-    payload = speakers.reconcile_chunks(chunks)
+    payload = speakers.reconcile_chunks(chunks,
+                                        boundary_plan=boundaries.keep_plan(bundle, job))
     payload["video_id"] = job["video_id"]
     _write_json(bundle / "derived" / "transcript.json", payload)
 
@@ -1410,7 +1652,8 @@ def stage_index(bundle: Path) -> Path:
 
 def run(url: str, *, bundle_root: Path = Path("data"),
         stages: tuple[str, ...] | None = None,
-        chunk_max_secs: float = audio.DEFAULT_CHUNK_MAX_SECS,
+        chunk_max_secs: float | None = None,
+        chunk_target_secs: float | None = None,
         overlap_secs: float = audio.DEFAULT_OVERLAP_SECS,
         language_codes: list[str] | None = None,
         width: int = DEFAULT_WIDTH, daily_limit: int = DEFAULT_DAILY_LIMIT,
@@ -1421,7 +1664,10 @@ def run(url: str, *, bundle_root: Path = Path("data"),
         at: list[float] | None = None,
         max_frames: int = visual.DEFAULT_MAX_FRAMES,
         transcriber=None, api_key: str | None = None,
-        allow_blocked_embed: bool = False) -> dict[str, Any]:
+        allow_blocked_embed: bool = False,
+        before_assemble=None) -> dict[str, Any]:
+    """`before_assemble(bundle)` 은 assemble 직전에 부른다. MCP 백그라운드 등록이
+    에이전트의 경계 검토를 기다리는 자리다 (mcp_server._await_boundaries)."""
     video_id = video_id_from_url(url)
     bundle = bundle_path(bundle_root, video_id)
     bundle.mkdir(parents=True, exist_ok=True)
@@ -1452,7 +1698,10 @@ def run(url: str, *, bundle_root: Path = Path("data"),
             if stage == "fetch":
                 summary["stages"][stage] = stage_fetch(bundle, url, force=force, video=video)
             elif stage == "plan":
-                job = stage_plan(bundle, url, chunk_max_secs=chunk_max_secs,
+                plan_max, plan_target = _resolve_chunk_plan(bundle, chunk_max_secs,
+                                                            chunk_target_secs)
+                job = stage_plan(bundle, url, chunk_max_secs=plan_max,
+                                 chunk_target_secs=plan_target,
                                  overlap_secs=overlap_secs, language_codes=language_codes,
                                  force=force)
                 summary["stages"][stage] = {"chunks": len(job["chunks"])}
@@ -1471,6 +1720,8 @@ def run(url: str, *, bundle_root: Path = Path("data"),
                 summary["usage"] = usage.summary(ledger, resolved_api_key,
                                                  daily_limit=daily_limit)
             elif stage == "assemble":
+                if before_assemble is not None:
+                    before_assemble(bundle)
                 job = job if job is not None else _load_job(bundle)
                 payload = stage_assemble(bundle, job)
                 summary["stages"][stage] = {"words": len(payload["words"])}
@@ -1552,6 +1803,8 @@ def status(bundle: Path, *, ledger: Path | None = None, api_key: str | None = No
             )
         # 번역문 검사를 실제로 했는지. 로그는 흘러가므로 여기에 남는다.
         info["translation_guard"] = _guard_state(job, complete)
+        # 청크 경계 검토 진행도. ready 는 에이전트가 지금 합칠 수 있는 경계다.
+        info["boundaries"] = boundaries.overview(bundle, job)
     info["artifacts"] = {
         name: (bundle / rel).exists() for name, rel in (
             ("captions", "raw/captions.json"),
@@ -1679,7 +1932,12 @@ def main() -> int:
     run_cmd.add_argument("--stages", default=None,
                          help="쉼표 구분. 생략하면 기본(%s), all 이면 전체"
                               % ",".join(DEFAULT_STAGES))
-    run_cmd.add_argument("--chunk-max-secs", type=float, default=audio.DEFAULT_CHUNK_MAX_SECS)
+    run_cmd.add_argument("--chunk-max-secs", type=float, default=None,
+                         help="청크 최대 길이(초). 생략하면 기존 번들은 쓰던 값, 새 번들은 %d초"
+                              % audio.DEFAULT_CHUNK_MAX_SECS)
+    run_cmd.add_argument("--chunk-target-secs", type=float, default=None,
+                         help="청크 기준 길이(초). 자투리는 나눠 붙인다. 생략하면 기존 번들은 "
+                              "쓰던 값, 새 번들은 %d초" % audio.DEFAULT_CHUNK_TARGET_SECS)
     run_cmd.add_argument("--overlap-secs", type=float, default=audio.DEFAULT_OVERLAP_SECS)
     run_cmd.add_argument("--language", default=None, help="쉼표 구분. 생략하면 자동 감지")
     run_cmd.add_argument("--width", type=int, default=DEFAULT_WIDTH)
@@ -1717,7 +1975,9 @@ def main() -> int:
         at = [float(s) for s in args.at.split(",") if s.strip()] if args.at else None
         summary = run(args.url, bundle_root=args.bundle_root,
                       stages=resolve_stages(args.stages),
-                      chunk_max_secs=args.chunk_max_secs, overlap_secs=args.overlap_secs,
+                      chunk_max_secs=args.chunk_max_secs,
+                      chunk_target_secs=args.chunk_target_secs,
+                      overlap_secs=args.overlap_secs,
                       language_codes=codes, width=args.width, daily_limit=args.daily_limit,
                       rpm_limit=args.rpm_limit, request_interval=args.request_interval,
                       force=args.force, video=not args.skip_video,

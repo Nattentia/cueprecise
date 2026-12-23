@@ -621,9 +621,118 @@ def load_state(bundle: Path, lang: str) -> dict[str, Any] | None:
     return state
 
 
+def stale_line_keys(lines: dict[str, Any], indexed: Indexed) -> set[str]:
+    """지금 전사에 대해 더는 쓸 수 없는 저장 번역의 키.
+
+    문장 키는 (시각, 원문)의 해시라서, 키가 살아 있으면 그 문장은 바뀌지 않은
+    것이고 번역도 그대로 유효하다. 예외는 병합(`N|=`)이다 — 머리 줄의 번역이
+    뒤따르는 문장들의 내용까지 품고 있으므로, 묶음의 구성원 하나가 사라지거나
+    묶음이 더는 연속하지 않으면 머리 줄 번역은 이제 **다른 내용**을 품은 셈이다.
+    실측(`ySV9CaDPTak`): 전사를 이어 받자 149번(머리)은 키가 살아남고 150번
+    (구성원)만 바뀌어, 새 150번 번역과 149번이 품은 옛 150번 내용이 두 번
+    표시됐다. 그런 묶음은 머리와 구성원을 모두 무효로 본다.
+    """
+    alive = indexed.by_key
+    stale = {key for key in lines if key not in alive}
+    members: dict[str, list[str]] = {}
+    broken: set[str] = set()
+    for key, line in lines.items():
+        head = (line or {}).get("merged_into")
+        if not head:
+            continue
+        if key in stale:
+            broken.add(head)  # 사라진 구성원 — 머리가 그 내용을 품고 있다.
+        else:
+            members.setdefault(head, []).append(key)
+    order = {item["key"]: position for position, item in enumerate(indexed.sentences)}
+    for head, keys in members.items():
+        if head not in order:
+            broken.add(head)
+            continue
+        positions = sorted(order[key] for key in keys)
+        if positions != list(range(order[head] + 1, order[head] + 1 + len(keys))):
+            broken.add(head)
+    for head in broken:
+        stale.add(head)
+        stale.update(members.get(head, []))
+    return {key for key in stale if key in lines}
+
+
+def _rebase_state(bundle: Path, state: dict[str, Any], words: list[dict[str, Any]],
+                  indexed: Indexed) -> dict[str, Any]:
+    """전사가 바뀐 뒤 상태를 새 문장 목록에 맞춘다. Gemini 호출 없음.
+
+    예전에는 지문이 다르면 옛 상태를 그대로 돌려줬고, 패킷은 옛 지문을 싣고
+    응답 검증은 새 지문과 비교해 **영원히** "전사가 바뀌었다"로 거절했다.
+    전사가 바뀌는 것은 정상 경로다(끊긴 전사 이어 받기, 재전사). 그래서 거절
+    대신 다시 기준을 잡는다:
+
+    - 유효한 번역(`stale_line_keys` 에 걸리지 않는 것)은 그대로 둔다.
+    - 무효가 된 줄은 지우지 않고 `orphaned_lines` 로 옮겨 숨긴다(CONTRACT §16
+      "키를 잃은 번역은 지우지 않고 숨긴다"). 그 문장은 번역 대기로 돌아간다.
+    - 용어집은 문장이 아니라 낱말 대응이므로 그대로 둔다. 근거(의심·후보)는
+      새 전사에서 **처음 보이는 것만** 목록 끝에 덧붙인다. 기존 S/C 번호와 용어의
+      근거 참조가 그대로 유지되고, 커서가 옛 목록 끝에 있으므로 용어 단계는 새
+      항목만 묻는다.
+    - 일관성 검사는 다시 돈다. 무엇을 했는지는 `rebases` 에 남긴다.
+    """
+    lines = state.get("lines") or {}
+    stale = stale_line_keys(lines, indexed)
+    dropped_missing = sum(1 for key in stale if key not in indexed.by_key)
+    orphaned = state.setdefault("orphaned_lines", {})
+    for key in stale:
+        line = lines.pop(key, None)
+        if line is not None:
+            orphaned[key] = {**line, "orphaned_from": state.get("sentences_fingerprint")}
+    state["lines"] = lines
+    rejects = state.get("rejects")
+    if isinstance(rejects, dict):
+        state["rejects"] = {key: value for key, value in rejects.items()
+                            if key in indexed.by_key}
+
+    evidence = state.setdefault("evidence", {"suspects": [], "candidates": []})
+    fresh = build_evidence(bundle, words, indexed)
+    known_pairs = {(item.get("gemini"), item.get("youtube"))
+                   for item in evidence.get("suspects") or []}
+    new_suspects = [item for item in fresh["suspects"]
+                    if (item.get("gemini"), item.get("youtube")) not in known_pairs]
+    known_texts = {item.get("text") for item in evidence.get("candidates") or []}
+    known_texts.update(term.get("src") for term in state.get("terms") or [])
+    new_candidates = [item for item in fresh["candidates"] if item.get("text") not in known_texts]
+    base_s = len(evidence.get("suspects") or [])
+    base_c = len(evidence.get("candidates") or [])
+    evidence.setdefault("suspects", []).extend(
+        {**item, "id": f"S{base_s + offset}"} for offset, item in enumerate(new_suspects, 1))
+    evidence.setdefault("candidates", []).extend(
+        {**item, "id": f"C{base_c + offset}"} for offset, item in enumerate(new_candidates, 1))
+    evidence["transcript_text"] = fresh["transcript_text"]
+    if new_suspects or new_candidates:
+        state["terms_done"] = False
+        state["terms_pending_retry"] = []
+        state["terms_stall_count"] = 0
+
+    state.setdefault("rebases", []).append({
+        "at": _now_iso(),
+        "from": state.get("sentences_fingerprint"),
+        "to": indexed.fingerprint,
+        "kept_lines": len(lines),
+        "dropped_missing": dropped_missing,
+        "dropped_broken_merge": len(stale) - dropped_missing,
+        "new_suspects": len(new_suspects),
+        "new_candidates": len(new_candidates),
+    })
+    state["sentences_fingerprint"] = indexed.fingerprint
+    state["consistency_done"] = False
+    return state
+
+
 def _get_or_init_state(bundle: Path, *, video_id: str, lang: str,
                        words: list[dict[str, Any]], indexed: Indexed) -> dict[str, Any]:
-    """상태를 읽거나, 없으면 `build_evidence` 로 한 번 만들어 저장한다."""
+    """상태를 읽거나, 없으면 `build_evidence` 로 한 번 만들어 저장한다.
+
+    전사가 바뀌었으면(`sentences_fingerprint` 불일치) `_rebase_state` 로 새
+    문장 목록에 맞춘 뒤 이어 간다.
+    """
     path = ko_path(bundle, lang)
     with locking.file_lock(_lock_path(path)):
         if path.exists():
@@ -632,9 +741,10 @@ def _get_or_init_state(bundle: Path, *, video_id: str, lang: str,
                 raise SubtitleError(
                     "translations/%s.json 의 schema_version(%r)을 알 수 없다."
                     % (lang, state.get("schema_version")))
-            if state.get("sentences_fingerprint") != indexed.fingerprint:
-                return state
             changed = False
+            if state.get("sentences_fingerprint") != indexed.fingerprint:
+                state = _rebase_state(bundle, state, words, indexed)
+                changed = True
             if (state.get("terms_done") and _all_translated(state, indexed)
                     and not state.get("consistency_done")):
                 _run_consistency_checks(state, indexed)
@@ -1951,6 +2061,10 @@ def viewer_payload(bundle: Path, lang: str = "ko") -> dict[str, Any]:
     video_id = str(bundle.name)
 
     lines_state = (state.get("lines") if state else None) or {}
+    # 아직 재기준을 잡지 않은 상태라도(전사만 바뀌고 자막 작업을 다시 부르지
+    # 않은 경우) 무효가 된 번역은 내보내지 않는다 — 같은 내용이 두 번 뜬다.
+    stale = stale_line_keys(lines_state, indexed)
+    lines_state = {key: value for key, value in lines_state.items() if key not in stale}
     terms_state = (state.get("terms") if state else None) or []
 
     sentences_out = []

@@ -57,7 +57,8 @@ class ToolSurfaceTests(unittest.TestCase):
             "cueprecise_register", "cueprecise_status", "cueprecise_outline", "cueprecise_query",
             "cueprecise_excerpt", "cueprecise_frames", "cueprecise_purge", "cueprecise_set_chapter_titles",
             "cueprecise_summary", "cueprecise_set_summary",
-            "cueprecise_subtitle", "cueprecise_set_subtitle"})
+            "cueprecise_subtitle", "cueprecise_set_subtitle",
+            "cueprecise_boundary", "cueprecise_set_boundary"})
 
     def test_every_tool_declares_an_input_schema(self) -> None:
         for tool in mcp_server.TOOLS:
@@ -78,6 +79,7 @@ class ToolSurfaceTests(unittest.TestCase):
                                             "stages": ["transcribe"]}}}
         with mock.patch("mcp_server.pipeline.run", return_value={"ok": True}) as run:
             reply = mcp_server.handle(message, bundle_root=Path("data"), api_key=key)
+            mcp_server.join_runs()
         self.assertNotIn("isError", reply["result"])
         self.assertEqual(run.call_args.kwargs["api_key"], key)
 
@@ -87,6 +89,7 @@ class ToolSurfaceTests(unittest.TestCase):
                               "arguments": {"url": "abcdefghijk"}}}
         with mock.patch("mcp_server.pipeline.run", return_value={"ok": True}) as run:
             mcp_server.handle(message, bundle_root=Path("data"))
+            mcp_server.join_runs()
         self.assertIs(run.call_args.kwargs["allow_blocked_embed"], False)
 
     def test_register_forwards_allow_blocked_embed(self) -> None:
@@ -96,6 +99,7 @@ class ToolSurfaceTests(unittest.TestCase):
                                             "allow_blocked_embed": True}}}
         with mock.patch("mcp_server.pipeline.run", return_value={"ok": True}) as run:
             mcp_server.handle(message, bundle_root=Path("data"))
+            mcp_server.join_runs()
         self.assertIs(run.call_args.kwargs["allow_blocked_embed"], True)
 
 
@@ -212,6 +216,7 @@ class ModernEraTests(unittest.TestCase):
             mcp_server.dispatch(
                 "cueprecise_register", {"url": "abcdefghijk"},
                 bundle_root=Path("data"), api_key=key)
+            mcp_server.join_runs()
         self.assertEqual(run.call_args.kwargs["api_key"], key)
 
     def test_serve_reads_and_writes_json_lines(self) -> None:

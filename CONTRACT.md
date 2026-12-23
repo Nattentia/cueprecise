@@ -20,11 +20,13 @@ claude 는 필요할 때 이 파일을 고치고, 고친 이유를 `DECISIONS/cl
 | `src/usage.py` | claude | 읽기만 |
 | `src/speakers.py` | claude | 읽기만 |
 | `src/completeness.py` | claude | 읽기만 |
+| `src/transcript_coverage.py` | claude | 읽기만 |
+| `src/boundaries.py` | claude | 읽기만 |
 | `CONTRACT.md` | 사람 | 읽기만 |
 | `DECISIONS/codex.md` | codex | 읽기만 (codex 복귀 전까지 동결) |
 | `DECISIONS/claude.md` | claude | 읽기만 |
 | `tests/fixtures/**` | 사람 | 읽기만 |
-| `tests/test_transcribe.py`, `tests/test_merge.py`, `tests/test_audio.py`, `tests/test_usage.py`, `tests/test_speakers.py`, `tests/test_completeness.py` | claude | 읽기만 |
+| `tests/test_transcribe.py`, `tests/test_merge.py`, `tests/test_audio.py`, `tests/test_usage.py`, `tests/test_speakers.py`, `tests/test_completeness.py`, `tests/test_coverage.py`, `tests/test_boundaries.py` | claude | 읽기만 |
 | `src/pipeline.py` | claude | 읽기만 |
 | `src/context.py` | claude | 읽기만 |
 | `src/visual.py` | claude | 읽기만 |
@@ -331,12 +333,47 @@ gh pr list
 ```
 
 - `status`: `planned | running | partial | complete | failed`.
-- 청크 수는 `ceil(total_secs / chunk_max_secs)`로 정하고 전체 길이에 균등 분배한다.
-- 각 청크는 검증 후에도 1790초를 넘으면 안 된다.
+- 청크 길이는 언제나 전체 길이를 균등하게 나눈 값이다. 청크 수는
+  `config.chunk_target_secs`(기본 900초)가 있으면 `floor(total_secs / chunk_target_secs)`,
+  없으면(옛 번들) `ceil(total_secs / chunk_max_secs)`에서 시작한다. 겹침을 더한 실제
+  길이가 `chunk_max_secs`(기본 1200초)를 넘으면 하나씩 늘린다. 곧 15분 단위로 자르되
+  자투리는 새 청크로 떼지 않고 나눠 붙인다(39분 영상은 19.5분 2개, 60분은 15분 4개).
+  근거: 로컬 전사 41회에서 21분 이하 청크는 고장 0/13, 21~25분 2/13, 25~30분 4/15.
+- 각 청크는 검증 후에도 `chunk_max_secs`를 넘으면 안 된다.
+- `chunk_target_secs`는 값이 있을 때만 `config`에 적는다. 옛 `config`와 같아야
+  재등록이 계획을 다시 세우지 않기 때문이다.
+- 등록할 때 값을 명시하지 않으면, 이미 `job.json`이 있는 번들은 그 번들의
+  `chunk_max_secs`와 `chunk_target_secs`를 이어 쓰고, 새 번들만 현재 기본값을 쓴다.
+  상한만 명시하면 기준 길이 없이 그 상한으로만 나눈다.
 - 첫 청크 외에는 앞 청크와 `overlap_secs`만큼 겹칠 수 있다.
 - `path`와 `transcript_path`는 knowledge bundle 루트 기준 상대 경로다.
 - 실제 API 요청 직전에 `attempts`를 증가시킨다.
 - 완료 checkpoint가 fingerprint/config와 일치하면 API를 다시 호출하지 않는다.
+- **청크 완료는 응답 상태가 아니라 덮임으로 판정한다.** Gemini 는 `completed`
+  응답으로 받아적기를 멈추거나 단어 시각을 망가뜨린다(실측: 로컬 40개 청크 중 6개).
+  검증 근거는 **원본 오디오의 무음 검출 하나**다(`transcript_coverage.silent_spans`).
+  두 단계가 같은 측정을 쓴다:
+  1. 응답 안 덩어리 고르기(`transcribe._split_misplaced`, §8).
+  2. 덮임 게이트(`transcript_coverage.assess`): 단어 사이 구멍에서 소리가 난 시간이
+     `MISSING_SOUND_SECS`(120초) 이상이면 빠진 것이다. 자막은 판정을 되돌리기만 한다
+     (구멍 안 자막 단어가 8개 미만이면 음악으로 본다). 결과는 청크 transcript 의
+     `coverage`(`verdict`, `missing`, `largest_hole_sound_secs`, `sound_measured`,
+     잘랐으면 `cut_at`, `dropped_after_cut`)로 남는다.
+- 빠진 구멍이 있으면 첫 구멍에서 청크를 자른다: 구멍 뒤 단어를 덜어 내고 transcript 의
+  `chunk_end` 를 구멍 시작으로 고친 뒤, 구멍부터 원래 청크 끝까지를 새 청크로 계획에
+  덧붙여 같은 실행 안에서 이어 받는다. 청크들은 시각순 사슬로 남는다. 이어 받기
+  청크는 optional `continues`(원래 청크 `index`)와 `for_hole`([시작, 끝])을 갖고,
+  `index` 는 기존 최댓값 + 1이다. `chunks` 는 `start` 순으로 둔다. 번호는 이름표일 뿐
+  시각 순서가 아니다 — 청크를 잇는 쪽은 `chunk_start` 로 정렬한다.
+- 같은 구멍을 이어 받기로 물었는데 `MIN_PROGRESS_SECS` 도 못 나아갔으면 더 묻지 않는다.
+  원래 청크 하나에 이어 받기는 `MAX_CONTINUATIONS`(4)회까지다. 메우지 못한 구멍은
+  optional `coverage_gaps` 에 남기고 job `status` 를 `partial` 로 둔다. 완료로 숨기지 않는다.
+- 이어 받기 청크에서만 단어 0개를 결과로 받는다(그 구멍은 위 규칙으로 gap 이 된다).
+  원래 청크의 빈 응답은 여전히 실패다.
+- 원본 오디오가 없어 무음을 못 재면 구멍 전체를 소리로 본다(확인하는 쪽으로 기운다).
+- `coverage` 가 없는 완료 청크(이 규칙 이전에 만든 번들)는 다음 `transcribe` 에서 다시
+  판정한다. 저장된 응답을 다시 읽을 수 있으면 호출 없이 다시 파싱하고, 빠진 구멍이
+  있을 때만 Gemini 를 부른다.
 
 ## 8. transcript 확장 — 청크와 화자
 
@@ -367,6 +404,14 @@ gh pr list
   안. 순서는 저장 직전 start 로 정렬해 맞춘다.
 - **고친 값은 다음 단어의 기준으로 삼지 않는다.** 잘못된 값 하나가 뒤를 오염시키면
   안 된다(실측: `start=22,979s` 한 단어 때문에 뒤 3,602단어가 전부 손상으로 걸렸다).
+- **타임라인은 처음부터 이어진다.** 응답을 시각이 이어지는 덩어리로 나눠(60초 넘게
+  튀면 새 덩어리) 응답 순서대로 본다. 받아들인 타임라인보다 크게 뒤로 간 덩어리와,
+  소리가 120초 이상 나는 구간을 건너뛰어 앞으로 간 덩어리는 시각이 틀린 것이다. 이런
+  덩어리가 있으면 시각이 크게 망가진 낱단어(end 없음, end ≪ start, 오디오 밖)도 함께
+  떼어 `misplaced_words` 에 남긴다. 실측 유형: 끝에 깨진 토큰(`が表示なし` 6.9초),
+  10~20초를 맴돎, 남은 내용을 청크 전체에 늘어뜨림, 앞쪽 일부가 1,000초대로 튐.
+  떼어 낸 자리는 §7 덮임 게이트가 구멍으로 잡는다. 떼어 낼 덩어리가 없으면 손대지
+  않아 "전반적 손상이면 중단" 규칙이 그대로 돈다. 오디오 길이를 모르면 자르지 않는다.
 - 같은 시각의 같은 글자는 한 번만 남긴다. 모델이 같은 구간을 두 번 뱉는 일이 있다
   (실측 8,176단어 중 148단어). 지운 개수는 `duplicate_words_removed`로 남긴다.
 - `captions.json`의 `video_id`는 번들 이름으로 고정한다. 파일 이름에서 뽑으면
@@ -499,6 +544,33 @@ data/<video_id>/
 - 특정 내용/시각의 자막과 프레임 조회
 - derived 재생성 및 명시적 영상 자료 삭제
 - 번역 자막 작업 패킷 조회와 호스트 번역 저장 (16절)
+- 청크 경계 검토 패킷 조회와 호스트 결정 저장 (`cueprecise_boundary`, `cueprecise_set_boundary`)
+
+**등록은 전사가 필요하면 백그라운드로 돈다.** 도구 호출은 요청 하나에 응답 하나라서,
+등록이 전사 내내 응답을 붙잡으면 호스트가 그 사이에 아무것도 못 한다. 그래서
+`cueprecise_register` 는 전사 단계가 들어 있으면 작업 스레드를 띄우고 바로 응답한다
+(`wait: true` 면 예전처럼 끝까지 기다린다). 이것이 `handle()` 무상태 원칙의 유일한
+예외다. 실행 상태(`state`, `stage`, `error`)만 프로세스 메모리에 두고, 프로세스가 끝나면
+사라진다. 진행 자체는 `job.json` 에 있으므로 다시 등록하면 이어받는다. 같은 번들에
+작업이 돌고 있으면 두 번째 등록은 새로 시작하지 않고 `already_running` 을 돌려준다.
+
+**청크 경계 검토.** 이웃한 두 청크의 겹침 구간은 두 전사가 갈린다. 철자·시각이 같은 단어만
+지우는 기계 대조는 갈린 곳을 둘 다 남긴다(실측: 경계 25곳 거의 전부, "해주는 해 주는",
+"강릉시, 광명시"). 갈린 곳은 호스트 에이전트가 앞뒤 문맥을 읽고 판단한다.
+
+- 두 청크가 다 끝난 경계부터 패킷이 나온다. 패킷은 겹침의 두 전사(A=앞 청크, B=뒤 청크,
+  단어 id 포함)와 앞뒤 30초 문맥이다. 호스트는 등록 직후부터 패킷을 받아 전사가 도는
+  사이에 처리한다. 준비된 경계가 없으면 `cueprecise_boundary` 가 최대 `wait_secs` 기다린다.
+- 호스트는 A·B 의 단어 id 를 말한 순서대로 골라 보낸다. 새 단어를 지어내거나 철자를
+  고치지 않는다. 그래야 단어별 시각과 화자 라벨이 산다. 없는 id, 중복 id, 1.5초 넘게
+  거꾸로 가는 순서는 거절한다.
+- 결정은 번들 루트 `boundaries.json` 에 두 전사의 지문과 함께 남는다. 전사가 바뀌면 그
+  결정은 쓰지 않고 다시 묻는다. assemble 은 결정이 있는 경계에서 고른 단어만 남기고,
+  없는 경계는 기계 대조로 합친다. 화자 정합은 어느 쪽이든 겹침 전체로 먼저 한다.
+- 백그라운드 등록은 호스트가 이번 실행에서 경계 검토를 시작했을 때만, assemble 직전에
+  남은 경계를 최대 300초 기다린다. 아무도 검토하지 않으면 기다리지 않는다.
+- assemble 이 지난 뒤 결정이 들어오면 assemble·merge·chapters·index 를 다시 돌린다
+  (Gemini 호출 없음). `status.boundaries` 는 `total / decided / ready / waiting` 을 보인다.
 
 최종 acceptance:
 
@@ -698,6 +770,12 @@ data/<video_id>/
   `purge --scope derived` 가 지우지 않는다. `raw`·`all` 만 지운다.
 - 번역은 문장 키(시작·끝·원문 해시)에 붙는다. 전사나 병합이 바뀌어도 키가 같은
   문장의 번역은 유지한다. 키를 잃은 번역은 지우지 않고 숨긴다.
+- 전사가 바뀌면(`sentences_fingerprint` 불일치) 다음 `cueprecise_subtitle`이
+  상태를 새 문장 목록에 맞춘다(재기준). 거절하지 않는다. 키를 잃은 줄과, 구성원이
+  사라졌거나 더는 연속하지 않는 병합 묶음(머리+구성원)은 `orphaned_lines`로 옮긴다.
+  새 전사에서 처음 보이는 의심·후보만 근거 목록 끝에 새 번호로 덧붙이고 기존
+  S/C 번호는 바꾸지 않는다. 한 일은 `rebases`에 남긴다. 뷰어는 재기준 전에도
+  무효가 된 병합 묶음을 내보내지 않는다.
 - 쓰기는 파일 잠금 안에서 원자적으로 한다. 번들 잠금(`BundleBusy`)을 쓰지 않는다.
 
 ### 흐름

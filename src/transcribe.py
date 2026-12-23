@@ -46,6 +46,18 @@ class TranscriptionResultError(ValueError):
     """The API completed but did not return the contracted word annotations."""
 
 
+class EmptyTranscriptionError(TranscriptionResultError):
+    """응답에 word_info 가 하나도 없다.
+
+    보통은 실패다. 하지만 잘린 전사의 꼬리를 이어 받는 청크에서는 "그 구간에
+    말이 없었다"는 정상 결과일 수 있어 호출자가 구분할 수 있게 따로 둔다.
+    """
+
+
+TIMELINE_JUMP_SECS = 60.0
+"""시각이 이만큼 넘게 튀면 다른 덩어리로 본다(`_split_misplaced`). 실측 겹쳐 말하기
+맞장구는 최대 30.7초 일렀고, 고장은 모두 수백 초 이상 튀었다."""
+
 def _offset(v: Any) -> float | None:
     """'12.34s' 또는 12.34 -> 12.34"""
     if v is None:
@@ -175,9 +187,97 @@ def _drop_duplicates(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def _sound_between(silences: list[tuple[float, float]], lo: float, hi: float) -> float:
+    silent = sum(max(0.0, min(hi, b) - max(lo, a)) for a, b in silences)
+    return (hi - lo) - silent
+
+
+def _split_misplaced(entries: list[dict[str, Any]], audio_secs: float | None = None,
+                     silences: list[tuple[float, float]] | None = None
+                     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """타임라인과 모순되는 단어 덩어리를 떼어 낸다. 시각은 청크 로컬이다.
+
+    실측 네 유형, 모두 응답 상태는 `completed` 였다.
+    - 끝에 깨진 토큰 하나(`ySV9CaDPTak`: 696.8초 다음 `が表示なし` 6.9초, end 없음).
+    - 도중부터 시각이 10~20초를 맴돎(`ku6ae43f857`: 468초 이후 약 460단어).
+    - 도중부터 남은 내용을 청크 전체에 늘어뜨림(`ku6ae43a834` 청크 1: 1,020초까지
+      2,069단어 뒤에 574단어가 11~1,302초에 듬성듬성. 실제로는 마지막 282초 분량.
+      `AMvF8VrTXWg` 청크 0 도 같다).
+    - 앞쪽 일부만 엉뚱한 곳으로 튐(`ku6b1258c85` 청크 1: 9.6초 다음 30단어가
+      1,000초대, 그 뒤 20.7초부터 정상).
+
+    규칙은 하나다: **타임라인은 처음부터 이어진다.** 응답을 시각이 이어지는
+    덩어리로 나누고(`TIMELINE_JUMP_SECS` 넘게 튀면 새 덩어리) 응답 순서대로 본다.
+    받아들인 타임라인 끝보다 크게 **뒤로** 간 덩어리는 버린다. 크게 **앞으로**
+    건너뛴 덩어리는 건너뛴 구간이 거의 조용할 때만 받아들인다(강의 휴식 같은
+    정적) — 소리가 `transcript_coverage.MISSING_SOUND_SECS` 이상 난 구간을 건너뛰었다면
+    시각이 틀린 것이다. 무음을 잴 수 없으면(`silences=None`) 앞으로 건너뛰기는 받아들인다.
+
+    시각 자체가 크게 망가진 낱단어(end 없음, end 가 start 보다 한참 이름, 오디오
+    밖)는 버린 덩어리가 있을 때만 함께 뗀다 — 재설정 경계의 증상이기 때문이다.
+    버린 덩어리가 없으면 손대지 않아 `_repair` 와 `_check` 의 "전반적 손상이면
+    중단" 규칙이 그대로 돈다. 겹쳐 말하기 맞장구(실측 최대 30.7초 이름)는 덩어리를
+    나누지 않는다. 오디오 길이를 모르면 기준이 없으니 자르지 않는다.
+
+    떼어 낸 단어는 호출자가 `misplaced_words` 로 남긴다. 그 구간은 덮임 판정
+    (`transcript_coverage`)이 구멍으로 잡아 다시 받는다.
+    """
+    if not audio_secs or not entries:
+        return entries, []
+    limit = audio_secs + RANGE_SLACK_SECS
+    jump = TIMELINE_JUMP_SECS
+
+    def broken(entry: dict[str, Any]) -> bool:
+        start, end = entry["start"], entry["end"]
+        return (start is None or end is None or start < 0 or end > limit
+                or end < start - jump)
+
+    runs: list[list[Any]] = []   # [첫 index, 끝 index, lo, hi, 망가진 낱단어]
+    for index, entry in enumerate(entries):
+        start, end = entry["start"], entry["end"]
+        if broken(entry):
+            point = start if start is not None and 0 <= start <= limit else None
+            runs.append([index, index, point, point, True])
+            continue
+        last = next((run for run in reversed(runs) if not run[4]), None)
+        if last is not None and runs[-1] is last and abs(start - last[3]) <= jump:
+            last[1] = index
+            last[2] = min(last[2], start)
+            last[3] = max(last[3], end)
+        else:
+            runs.append([index, index, start, end, False])
+
+    from transcript_coverage import MISSING_SOUND_SECS  # 같은 근거, 같은 문턱
+
+    reached = 0.0
+    rejected: list[int] = []
+    for position, run in enumerate(runs):
+        lo, hi, is_broken = run[2], run[3], run[4]
+        if is_broken:
+            if lo is not None and lo < reached - jump:
+                rejected.append(position)  # 타임라인과 모순되는 낱단어
+            continue
+        if lo < reached - jump:
+            rejected.append(position)  # 뒤로 갔다
+            continue
+        if (lo > reached + jump and silences is not None
+                and _sound_between(silences, reached, lo) >= MISSING_SOUND_SECS):
+            rejected.append(position)  # 소리 나는 구간을 건너뛰었다
+            continue
+        reached = max(reached, hi)
+    if not rejected:
+        return entries, []
+    drop = set(rejected) | {position for position, run in enumerate(runs) if run[4]}
+    keep: list[dict[str, Any]] = []
+    misplaced: list[dict[str, Any]] = []
+    for position, run in enumerate(runs):
+        (misplaced if position in drop else keep).extend(entries[run[0]:run[1] + 1])
+    return keep, misplaced
+
+
 def _check(words: list[dict[str, Any]], repairs: list[dict[str, Any]]) -> None:
     if not words:
-        raise TranscriptionResultError(
+        raise EmptyTranscriptionError(
             "Gemini 응답에 word_info가 없습니다. verbatim/word timestamp 설정과 "
             "오디오 내용을 확인하세요."
         )
@@ -203,7 +303,8 @@ def _extract_words(raw: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def parse_raw(raw: dict[str, Any], language_codes: list[str] | None = None,
-              video_id: str | None = None, audio_secs: float | None = None
+              video_id: str | None = None, audio_secs: float | None = None,
+              silences: list[tuple[float, float]] | None = None
               ) -> dict[str, Any]:
     """응답 원문 -> transcript.json 페이로드. API 를 호출하지 않는다.
 
@@ -218,7 +319,7 @@ def parse_raw(raw: dict[str, Any], language_codes: list[str] | None = None,
             f"Gemini 응답 상태가 completed 가 아니라 {status!r} 입니다. 전사가 "
             "중간에 끊겼을 수 있어 쓰지 않습니다."
         )
-    entries = _annotations(raw)
+    entries, misplaced = _split_misplaced(_annotations(raw), audio_secs, silences)
     words, repairs = _repair(entries, audio_secs=audio_secs)
     duplicates = len(entries) - len(words)
     _check(words, repairs)
@@ -233,6 +334,8 @@ def parse_raw(raw: dict[str, Any], language_codes: list[str] | None = None,
         payload["timestamp_repairs"] = repairs
     if duplicates:
         payload["duplicate_words_removed"] = duplicates
+    if misplaced:
+        payload["misplaced_words"] = misplaced
     return payload
 
 
@@ -253,13 +356,16 @@ def _audio_seconds(audio: str) -> float | None:
         return None
 
 
-def from_raw(raw_path: Path) -> dict[str, Any]:
-    """저장된 응답 원문으로 결과를 다시 만든다. Gemini 호출 0회."""
+def from_raw(raw_path: Path, silences: list[tuple[float, float]] | None = None
+             ) -> dict[str, Any]:
+    """저장된 응답 원문으로 결과를 다시 만든다. Gemini 호출 0회.
+
+    `silences` 는 청크 로컬 시각의 무음 구간이다(`_split_misplaced`)."""
     stored = json.loads(Path(raw_path).read_text(encoding="utf-8"))
     start, end = stored.get("chunk_start"), stored.get("chunk_end")
     audio_secs = (float(end) - float(start)) if start is not None and end is not None else None
     return parse_raw(stored.get("response"), stored.get("language_codes"),
-                     audio_secs=audio_secs)
+                     audio_secs=audio_secs, silences=silences)
 
 
 def server_requests(raw: dict[str, Any]) -> int:
@@ -360,7 +466,8 @@ def request_raw(audio: str, langs: str | None, *,
 def transcribe(audio: str, langs: str | None, raw_path: Path | None = None,
                meta: dict[str, Any] | None = None,
                api_key: str | None = None,
-               on_extra_requests=None) -> dict:
+               on_extra_requests=None,
+               silences: list[tuple[float, float]] | None = None) -> dict:
     """`meta` 는 이 응답이 어느 입력에 대한 것인지 적어 두는 꼬리표다.
 
     저장된 응답을 나중에 재사용할 때, 그 사이 청크 경계나 입력 오디오가
@@ -375,7 +482,7 @@ def transcribe(audio: str, langs: str | None, raw_path: Path | None = None,
                                    "language_codes": codes, "response": raw}
         payload.update(meta or {})
         _write_raw(Path(raw_path), payload)
-    return parse_raw(raw, codes, audio_secs=_audio_seconds(audio))
+    return parse_raw(raw, codes, audio_secs=_audio_seconds(audio), silences=silences)
 
 
 def main() -> int:

@@ -152,10 +152,27 @@ def _read_owner(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def replace_file(tmp: Path, path: Path) -> None:
+    """`tmp` 를 `path` 자리로 원자적으로 옮긴다.
+
+    Windows 는 다른 스레드가 `path` 를 읽느라 열어 둔 찰나에 바꿔치기를 거절한다
+    (PermissionError). MCP 백그라운드 등록 중에는 상태 조회가 같은 파일을 읽으므로
+    잠깐 기다렸다 다시 해 본다.
+    """
+    for attempt in range(20):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
 def _write_owner(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    replace_file(tmp, path)
 
 
 def _is_stale(owner: dict[str, Any], stale_after: float) -> bool:
