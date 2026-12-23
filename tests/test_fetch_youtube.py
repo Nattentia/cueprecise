@@ -141,7 +141,7 @@ class SubtitleLanguageTests(unittest.TestCase):
 
     def _fake_yt_dlp(self, produced: dict[str, str]):
         """요청한 언어 중 `produced` 에 있는 것만 파일로 만든다."""
-        def run(command, capture_output=True, text=True):
+        def run(command, capture_output=True, text=True, **kwargs):
             self.commands.append(list(command))
             langs = command[command.index("--sub-langs") + 1].split(",")
             target = Path(command[command.index("-o") + 1]).parent

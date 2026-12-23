@@ -2910,3 +2910,16 @@ main 에 #113 누락 점검(`completeness.py`, 자막·겹침 대조, `derived/c
 자막으로 남은 구멍을 **알린다.** 메우고 나서 남은 것을 알리는 순서라 서로 겹치지 않는다.
 #113 의 응답 상태 검사(`completed` 가 아니면 버림)와 이어받기 요청 장부도 그대로 둔다.
 
+
+## 2026-12-23 · 파이프라인 자식 프로세스는 stdin 을 물려받지 않는다 (v0.2.13)
+
+백그라운드 등록(바로 위 항목)을 실제 영상(ySV9CaDPTak)에 돌리자 yt-dlp 가 두 번 다 받은 것
+없이 멈췄다. 같은 명령을 따로 돌리면 몇 초 만에 끝났다. MCP 서버는 stdin 파이프로 Claude 와
+대화하고, 메인 스레드는 늘 그 파이프를 읽으며 기다린다. 등록이 다른 스레드로 옮겨 가면서
+자식(yt-dlp, ffmpeg 등)이 그 파이프를 물려받은 채 시작했고, Windows 에서 시작 단계에서 걸렸다.
+
+파이프라인이 띄우는 자식 실행 11곳(audio 2, chapters 1, fetch_youtube 1, pipeline 4,
+transcript_coverage 1, visual 2)에 `stdin=subprocess.DEVNULL` 을 준다. 자식은 입력을 쓰지
+않으므로 동작은 그대로다. `tests/test_child_stdin.py` 가 이 모듈들의 subprocess
+호출(run/Popen/check_output/call)이 stdin 이나 input 을 지정하는지 AST 로 확인해, 새 호출이
+빠뜨리지 않게 한다. 테스트 780개 통과.

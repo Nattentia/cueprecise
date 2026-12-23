@@ -92,7 +92,7 @@ def _download_subs(url: str, directory: Path, langs: tuple[str, ...], *,
                 "--skip-download", "--convert-subs", "srt", "-o", str(target), url]
     # 출력을 삼킨다. MCP 서버는 stdout 을 JSON-RPC 통로로 쓰므로 자식
     # 프로세스가 거기에 쓰면 프로토콜이 깨진다.
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError("yt-dlp 자막 취득 실패: " + (result.stderr or "")[-300:])
     return sorted(directory.glob("*.srt"))
