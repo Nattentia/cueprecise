@@ -873,7 +873,9 @@ _TERMS_RULES: tuple[str, ...] = (
     "단어는 표기가 달라도 용어가 아니다 — S<n>|- 로 건너뛴다.",
     "gemini 와 youtube/slide 가 다른 의심(S)이 고유명사·전문용어의 전사 오류면 교정 용어로 만들고 근거에 "
     "그 S번호를 적어라.",
-    "원어가 Gemini 원문 표기와 다르면(=교정) 근거에 S번호가 반드시 있어야 한다.",
+    "원어가 Gemini 원문 표기와 다르면(=교정) 근거에 S번호가 반드시 있어야 한다. "
+    "단 띄어쓰기·하이픈·슬래시·대소문자만 다르면 교정이 아니다 — 원어 칸에 해설에 보일 바른 "
+    "표기(예: go no go → Go/No-go, Boost back → Boostback)를 쓰면 된다.",
     "번역어를 모르면 ? 를 쓴다 (원문 유지, uncertain 표시).",
     "짧은해설이 있으면 긴설명도 있어야 한다.",
     "짧은해설(<=16자)·긴설명은 비전공자가 모를 전문용어에만 적는다. 농담·문화 해설은 만들지 않는다.",
@@ -1103,8 +1105,6 @@ def _packet_translate(bundle: Path, state: dict[str, Any], indexed: Indexed,
                    "포함시켜라 — 병합된 문장의 시작은 /+1, /+2, 병합된 문장 안의 숨 지점은 /+1.2 처럼 써라. "
                    "합쇼체로 쓴다. "
                    "/k, /+n 번호는 항상 오름차순으로 써라 — 한국어 어순이 뒤집혀도 표시는 원문 시간순이다. "
-                   "원문이 기호·숫자뿐이어도 번역문의 한글 비율은 30% 이상이어야 한다(기호를 그대로 "
-                   "베끼지 말고 한국어로 풀어써라). "
                    "/k 로 나눈 구간도 각각 초당 약 13자를 넘기지 마라(문장 전체 글자상한과 별개다). "
                    "'-- N~M번 이미 번역됨(생략) --' 표시는 그 사이 문장이 이미 처리됐다는 뜻이다 — "
                    "표시 앞뒤 문장이 바로 이어진다고 보지 마라.")
@@ -1380,6 +1380,28 @@ def _first_occurrence_time(pairs: list[tuple[str, float]], phrase: str) -> float
     return None
 
 
+def _spelling_variant(pairs: list[tuple[str, float]], phrase: str) -> tuple[str, float] | None:
+    """`phrase` 가 전사의 연속 단어와 글자(영숫자)만 같은 표기인가.
+
+    전사는 "go no go", "Boost back" 처럼 적지만 해설에는 "Go/No-go", "Boostback"
+    처럼 바른 표기를 보이고 싶다. 띄어쓰기·하이픈·슬래시·대소문자만 다르면 교정이
+    아니라 표기 정리로 본다. 찾으면 `(전사 표기, 첫 등장 시각)` 을 돌려준다.
+    """
+    target = re.sub(r"[^0-9a-z]", "", phrase.lower())
+    if not target:
+        return None
+    norms = [re.sub(r"[^0-9a-z]", "", text.lower()) for text, _ in pairs]
+    for start in range(len(pairs)):
+        joined = ""
+        for end in range(start, min(start + 6, len(pairs))):
+            joined += norms[end]
+            if joined == target:
+                return " ".join(text for text, _ in pairs[start:end + 1]), pairs[start][1]
+            if not target.startswith(joined):
+                break
+    return None
+
+
 def _contains_term(transcript_text: str, phrase: str) -> bool:
     """`phrase` 가 전사에 있는지 대소문자 무시 + 단어 경계로 본다.
 
@@ -1436,6 +1458,9 @@ def _apply_terms(bundle: Path, state: dict[str, Any], words: list[dict[str, Any]
             rejected.append({"line": term_id, "reason": "짧은해설이 있으면 긴설명도 있어야 한다"})
             continue
         is_correction = not _contains_term(transcript_text, src)
+        variant = _spelling_variant(gemini_pairs, src) if is_correction else None
+        if variant is not None:
+            is_correction = False
         evidence_suspect_ids = [e for e in evidence_ids if e.startswith("S") and e in known_suspects]
         evidence_suspect_id = evidence_suspect_ids[0] if evidence_suspect_ids else None
         if is_correction and evidence_suspect_id is None:
@@ -1447,7 +1472,11 @@ def _apply_terms(bundle: Path, state: dict[str, Any], words: list[dict[str, Any]
             continue
         heard = sorted({known_suspects[sid]["gemini"] for sid in evidence_suspect_ids
                         if _is_heard_form(known_suspects[sid]["gemini"], src)})
-        if evidence_suspect_id is not None:
+        if variant is not None:
+            # 표기만 정리한 용어: 원고 대조와 첫 등장 시각은 전사 표기로 한다.
+            heard = sorted(set(heard) | {variant[0]})
+            first_t = variant[1]
+        elif evidence_suspect_id is not None:
             # 교정된 용어는 교정 전(Gemini 원형) 표기로 첫 등장 시각을 찾는다.
             first_t = known_suspects[evidence_suspect_id]["t"]
         else:
@@ -1590,21 +1619,6 @@ def _numbers_of(text: str) -> set[str]:
     return {token.replace(",", "") for token in _NUMBER_RE.findall(text)}
 
 
-_LATIN_RUN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.\-]*")
-
-
-def _hangul_ratio(text: str) -> float:
-    """영문 용어(라틴 문자 연속)를 뺀 나머지에서 한글 비율을 잰다."""
-    stripped = _LATIN_RUN_RE.sub("", text)
-    letters = [ch for ch in stripped if ch.isalpha()]
-    if not letters:
-        # 영문 용어를 뺀 나머지에 글자가 하나도 없다 — 한글 문장이 아니라는
-        # 뜻이므로 통과시키지 않는다 (전부 영어인 답을 0/0 으로 봐주지 않는다).
-        return 0.0
-    hangul = sum(1 for ch in letters if _HANGUL_RE.match(ch))
-    return hangul / len(letters)
-
-
 # 넘김 표시는 홀로 선 토큰일 때만 인정한다. 앞이 줄 시작이나 공백이고 뒤도
 # 공백이나 줄 끝이어야 한다. 본문에 나오는 `C/3`, `1/2` 같은 표기를 넘김으로
 # 읽으면 그 문장은 번역할 방법이 없어진다.
@@ -1683,9 +1697,6 @@ def _validate_and_store_line(state: dict[str, Any], indexed: Indexed, item: dict
     times, error = _resolve_break_times(break_tokens, item, merged or [])
     if error:
         return False, error, []
-
-    if _hangul_ratio(text) < 0.30:
-        return False, "한글 비율이 30% 미만이다", []
 
     flags: list[str] = []
     if _numbers_of(item["text"]) - _numbers_of(text):
@@ -1826,9 +1837,9 @@ def _apply_translate(bundle: Path, state: dict[str, Any], indexed: Indexed, text
     # 마지막 조각의 끝을 사슬의 마지막 문장 끝까지 늘리고, `/+n` 이 가리킬 수
     # 있는 병합 문장 시작 시각 목록을 넘긴다.
     for number in sorted(responses):
-        if number in merge_target:
-            continue
         rest = responses[number]
+        if rest.strip() == "=":
+            continue  # 병합 선언은 1차에서 수락하거나 거절했다.
         item = by_no.get(number)
         if item is None:
             continue  # 묶음에 없는 번호는 조용히 무시한다 (거절 누적 아님).

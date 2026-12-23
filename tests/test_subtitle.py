@@ -152,6 +152,21 @@ class TermsPhaseTests(unittest.TestCase):
                 text="T1|TotallyNewTerm|번역어|짧은설명|긴설명|-")
             self.assertEqual(retry["next"]["phase"], "translate")
 
+    def test_spelling_only_variant_is_not_a_correction(self) -> None:
+        # 전사는 "Hello world." 인데 원어를 "Hello-World" 로 적었다. 글자는 같고
+        # 하이픈·대소문자만 다르다 — 근거 없이 받고, 전사 표기를 heard 에 남긴다.
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = self._bundle(Path(directory))
+            packet = subtitle.build_packet(bundle, video_id="vid", lang="ko")
+            result = subtitle.apply_response(
+                bundle, video_id="vid", phase="terms", fingerprint=packet["fingerprint"],
+                text="T1|Hello-World|헬로 월드|인사말|처음 하는 인사말|-")
+            self.assertEqual(result["accepted"], ["T1"])
+            term = subtitle.load_state(bundle, "ko")["terms"][0]
+            self.assertEqual(term["src"], "Hello-World")
+            self.assertEqual(term["heard"], ["Hello world"])
+            self.assertEqual(term["first_t"], 0.0)
+
     def test_literal_gemini_term_needs_no_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bundle = self._bundle(Path(directory))
@@ -225,7 +240,7 @@ class TranslatePhaseTests(unittest.TestCase):
             for attempt in range(subtitle.MAX_REJECTS):
                 result = subtitle.apply_response(
                     bundle, video_id="vid", phase="translate",
-                    fingerprint=packet["fingerprint"], text="1|this stays english")
+                    fingerprint=packet["fingerprint"], text="1| ?")
                 self.assertEqual(result["accepted"], [])
                 self.assertEqual(len(result["rejected"]), 1)
                 packet = result["next"]
@@ -996,12 +1011,12 @@ class TranslateBatchGapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bundle = self._bundle(Path(directory))
             packet = self._start_translate(bundle)
-            # 문장 1,3 은 정상 번역, 문장 2 만 한글 비율 미달로 거절돼 구멍이
+            # 문장 1,3 은 정상 번역, 문장 2 만 빈 번역으로 거절돼 구멍이
             # 된다. 문장 4 는 이번 응답에 아예 없어 다음 라운드까지 미번역으로
             # 남는다(아직 오지 않은 일감 역할).
             result = subtitle.apply_response(
                 bundle, video_id="vid", phase="translate", fingerprint=packet["fingerprint"],
-                text="1|안녕 세상아.\n2|this happened there\n3|다시 일어났습니다.")
+                text="1|안녕 세상아.\n2| ?\n3|다시 일어났습니다.")
             self.assertEqual(sorted(result["accepted"]), [1, 3])
             self.assertEqual([r["line"] for r in result["rejected"]], [2])
             self.assertEqual(result["next"]["phase"], "translate")
@@ -1026,7 +1041,6 @@ class TranslateBatchGapTests(unittest.TestCase):
             packet = self._start_translate(bundle)
             instructions = packet["instructions"]
             self.assertIn("오름차순", instructions)
-            self.assertIn("한글 비율은 30%", instructions)
             self.assertIn("초당 약 13자", instructions)
 
 

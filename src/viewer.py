@@ -281,6 +281,7 @@ PAGE_HTML = r"""<!doctype html>
   @media (max-width: 980px) { .wrap { grid-template-columns: 1fr; } }
 
   /* ---------------------------------------------------------- 극장 */
+  #theater:focus { outline: none; }
   #theater { position: relative; background: var(--surface); border-radius: var(--radius);
              box-shadow: var(--shadow); overflow: visible; border: 1px solid var(--line); }
   #stage { position: relative; background: #000; aspect-ratio: 16/9; overflow: hidden;
@@ -372,6 +373,9 @@ PAGE_HTML = r"""<!doctype html>
   .stepper { display: inline-flex; align-items: center; gap: 4px; }
   .stepper button { width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--line);
                     background: var(--bg); cursor: pointer; }
+  #advanced { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 4px; }
+  #advanced summary { cursor: pointer; font-size: 11px; font-weight: 700; color: var(--faint);
+                      letter-spacing: .06em; padding: 8px 0 4px; user-select: none; }
   .keys { color: var(--faint); font-size: 11.5px; margin-top: 10px; line-height: 1.8; }
   kbd { font: 11px ui-monospace, monospace; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line);
         background: var(--bg); color: var(--dim); }
@@ -452,7 +456,7 @@ PAGE_HTML = r"""<!doctype html>
 </header>
 
 <div class="wrap">
-  <div id="theater">
+  <div id="theater" tabindex="-1">
     <div id="stage">
       <div id="player"></div>
       <div id="blocked"><div>업로더가 외부 사이트 재생을 허용하지 않은 영상입니다.</div>
@@ -483,18 +487,20 @@ PAGE_HTML = r"""<!doctype html>
       <button class="textBtn" id="openBrowserBtn" title="기본 웹 브라우저에서 열기">브라우저에서 열기</button>
       <div id="settings">
         <h5>자막</h5>
-        <div class="field">크기 <input id="rFont" type="range" min="0.6" max="2.0" step="0.05"><output id="oFont"></output></div>
+        <div class="field">크기 <input id="rFont" type="range" min="0.3" max="2.0" step="0.05"><output id="oFont"></output></div>
         <div class="field">높이 <input id="rPos" type="range" min="4" max="40" step="1"><output id="oPos"></output></div>
-        <div class="field">스타일
-          <div class="seg"><button class="look" data-look="shadow">그림자</button><button class="look" data-look="box">상자</button></div>
-        </div>
-        <h5>싱크</h5>
-        <div class="field">자막 시간 조정
-          <span class="stepper"><button id="syncMinus">−</button><output id="oSync"></output><button id="syncPlus">+</button></span>
-        </div>
-        <input id="rSync" type="range" min="-5" max="5" step="0.1" hidden>
-        <h5>문장 목록</h5>
-        <div class="field">재생 위치 따라가기 <input id="cFollow" type="checkbox"></div>
+        <details id="advanced">
+          <summary>고급</summary>
+          <div class="field">스타일
+            <div class="seg"><button class="look" data-look="shadow">그림자</button><button class="look" data-look="box">상자</button></div>
+          </div>
+          <div class="field">해설 용어에 밑줄 <input id="cUnderline" type="checkbox"></div>
+          <div class="field">자막 시간 조정
+            <span class="stepper"><button id="syncMinus">−</button><output id="oSync"></output><button id="syncPlus">+</button></span>
+          </div>
+          <input id="rSync" type="range" min="-5" max="5" step="0.1" hidden>
+          <div class="field">문장 목록이 재생 위치 따라가기 <input id="cFollow" type="checkbox"></div>
+        </details>
         <div class="keys"><kbd>Space</kbd> 재생·정지 · <kbd>←</kbd><kbd>→</kbd> 5초 · <kbd>C</kbd> 자막 언어 · <kbd>T</kbd> 용어 해설 · <kbd>F</kbd> 전체화면</div>
       </div>
     </div>
@@ -527,9 +533,10 @@ const $ = id => document.getElementById(id);
 // 용어 해설 on/off 는 저장하지 않는다 — 페이지를 열 때마다 항상 꺼진 채로
 // 시작한다(사용자 확정 사항). 그래서 `PERSISTED_KEYS` 목록에 "terms" 를
 // 넣지 않고, 저장할 때도 그 키만 골라서 쓴다.
-const PERSISTED_KEYS = ["fontScale", "posPct", "mode", "follow", "syncByVideo", "look"];
+const PERSISTED_KEYS = ["fontScale", "posPct", "mode", "follow", "syncByVideo", "look", "underline"];
 function loadPrefs() {
-  const def = { fontScale: 1.0, posPct: 11, mode: "ko", follow: true, syncByVideo: {}, look: "shadow" };
+  const def = { fontScale: 1.0, posPct: 11, mode: "ko", follow: true, syncByVideo: {}, look: "shadow",
+                underline: false };
   try {
     const raw = localStorage.getItem("cueprecise:prefs");
     if (raw) Object.assign(def, JSON.parse(raw));
@@ -735,7 +742,7 @@ function renderCue(cue) {
   box.style.fontSize = cueFontPx() + "px";
   let html = cue.lines.map(line => {
     const safe = esc(line);
-    return '<span class="cueLine">' + (prefs.terms ? underlineTerms(safe) : safe) + '</span>';
+    return '<span class="cueLine">' + (prefs.terms && prefs.underline ? underlineTerms(safe) : safe) + '</span>';
   }).join("");
   if (cue.en) html += '<span class="cueEn">' + esc(cue.en) + '</span>';
   box.innerHTML = html;
@@ -1043,6 +1050,7 @@ function applyPrefsToUI() {
   $("rSync").value = syncOffset();
   $("oSync").textContent = (syncOffset() >= 0 ? "+" : "") + syncOffset().toFixed(1) + "초";
   $("cFollow").checked = !!prefs.follow;
+  $("cUnderline").checked = !!prefs.underline;
   $("cTerms").checked = !!prefs.terms;
   document.querySelectorAll(".mode").forEach(b =>
     b.classList.toggle("on", b.dataset.mode === prefs.mode));
@@ -1077,6 +1085,7 @@ $("rFont").oninput = e => { prefs.fontScale = parseFloat(e.target.value); savePr
 $("rPos").oninput = e => { prefs.posPct = parseFloat(e.target.value); savePrefs(); applyPrefsToUI(); placeCueLayer(); renderTermQueue(); };
 $("rSync").oninput = e => { setSyncOffset(parseFloat(e.target.value)); };
 $("cFollow").onchange = e => { prefs.follow = e.target.checked; savePrefs(); };
+$("cUnderline").onchange = e => { prefs.underline = e.target.checked; savePrefs(); rebuildDisplay(); };
 $("cTerms").onchange = e => {
   prefs.terms = e.target.checked; savePrefs();
   if (!prefs.terms) { termQueue.forEach(removeTermLine); firedTerms.clear(); }
@@ -1087,7 +1096,13 @@ $("cTerms").onchange = e => {
 
 // 창 크기·전체화면이 바뀌면 즉시 재배치.
 window.addEventListener("resize", () => { rebuildDisplay(); placeCueLayer(); });
-document.addEventListener("fullscreenchange", () => { rebuildDisplay(); placeCueLayer(); updateFsBtn(); });
+// 전체화면에 들어가면 키보드 포커스를 페이지로 되찾는다. 영상(YouTube iframe)이나
+// 체크박스가 포커스를 쥐고 있으면 방향키가 단축키로 오지 않는다.
+function claimKeyboard() { $("theater").focus({ preventScroll: true }); }
+document.addEventListener("fullscreenchange", () => {
+  rebuildDisplay(); placeCueLayer(); updateFsBtn();
+  if (document.fullscreenElement) claimKeyboard();
+});
 
 // --------------------------------------------------------------- 전체화면
 // Claude Desktop 인앱 브라우저 패널 같은 곳은 Fullscreen API 가 아예 없거나
@@ -1110,7 +1125,7 @@ function showOpenBrowserBtn() { $("openBrowserBtn").classList.add("show"); }
 function enterPseudoFullscreen() {
   $("theater").classList.add("pseudo-fs");
   document.body.classList.add("pseudo-fs-active");
-  rebuildDisplay(); placeCueLayer(); updateFsBtn();
+  rebuildDisplay(); placeCueLayer(); updateFsBtn(); claimKeyboard();
   showOpenBrowserBtn(); // 진짜 전체화면이 아니므로 빠져나갈 길을 늘 보여준다.
 }
 
@@ -1165,9 +1180,11 @@ document.addEventListener("mousemove", () => {
   if (isFullscreenish()) idleTimer = setTimeout(() => $("theater").classList.add("idle"), 2500);
 });
 
-// 단축키. 검색창에 입력 중이면 가로채지 않는다.
+// 단축키. 글자를 입력하는 칸(검색창)과 슬라이더만 가로채지 않는다. 체크박스·버튼에
+// 포커스가 있어도 단축키는 동작한다(용어 해설 스위치를 누른 뒤 방향키가 죽던 문제).
 document.addEventListener("keydown", e => {
-  if (e.target.closest("input, textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest("textarea, input:not([type=checkbox]):not([type=button])")
+      || e.ctrlKey || e.metaKey || e.altKey) return;
   const key = e.key.toLowerCase();
   if (key === " " || key === "k") {
     if (!player || !player.getPlayerState) return;
