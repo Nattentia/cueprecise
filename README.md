@@ -200,7 +200,7 @@ safely; a secret-bearing Codex TOML may be left without a backup to avoid copyin
 On Windows, the API key is encrypted with Windows DPAPI for the current user. Older plaintext
 CuePrecise keys are moved into the protected store during an upgrade.
 
-> **Unsigned preview:** `v0.2.13` is not digitally signed, so Windows may show an
+> **Unsigned preview:** `v0.2.14` is not digitally signed, so Windows may show an
 > unknown-publisher warning. Download it only from this repository's Releases page and
 > verify `SHA256SUMS.txt` if you want to check the file before installing it.
 
