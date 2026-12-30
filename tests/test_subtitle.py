@@ -955,6 +955,47 @@ class MergeLineTests(unittest.TestCase):
             segments = state["lines"][key1]["segments"]
             self.assertEqual(segments[-1]["end"], indexed.by_no[3]["end"])
 
+    def test_three_sentence_merge_is_followed_to_the_end(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = self._bundle_three(Path(directory))
+            packet = self._start_translate(bundle)
+            subtitle.apply_response(
+                bundle, video_id="vid", phase="translate", fingerprint=packet["fingerprint"],
+                text="1|전체 내용을 한 번에 옮깁니다.\n2|=\n3|=")
+            indexed = subtitle.index_sentences(bundle)
+            state = subtitle.load_state(bundle, "ko")
+            chain = subtitle._merge_chain(state, indexed, indexed.by_no[1])
+            self.assertEqual([item["no"] for item in chain], [2, 3])
+
+            # 셋째 문장만 바뀌어도, 그 내용을 품은 머리까지 묶음 전체가 무효다.
+            keys = [item["key"] for item in indexed.sentences]
+            self.assertEqual(subtitle.stale_line_keys(state["lines"], indexed), set())
+            path = bundle / "derived" / "transcript.json"
+            transcript = json.loads(path.read_text(encoding="utf-8"))
+            transcript["words"][-1]["text"] = "changed."
+            transcript["words"][-1]["word"] = "changed."
+            _write_json(path, transcript)
+            changed = subtitle.index_sentences(bundle)
+            self.assertNotIn(keys[2], changed.by_key)
+            self.assertEqual(subtitle.stale_line_keys(state["lines"], changed), set(keys))
+
+    def test_reviewing_a_three_sentence_merge_keeps_its_end(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = self._bundle_three(Path(directory))
+            packet = self._start_translate(bundle)
+            subtitle.apply_response(
+                bundle, video_id="vid", phase="translate", fingerprint=packet["fingerprint"],
+                text="1|전체 내용을 한 번에 옮깁니다.\n2|=\n3|=")
+            indexed = subtitle.index_sentences(bundle)
+            state = subtitle.load_state(bundle, "ko")
+            head = state["lines"][indexed.by_no[1]["key"]]
+            head.update(state="flagged", flags=["uncertain"], reviewed=False)
+            state["consistency_done"] = True
+            subtitle._apply_review(state, indexed, "1|전체 내용을 다시 옮깁니다.")
+            self.assertEqual(state["_last_result"]["accepted"], [1])
+            head = state["lines"][indexed.by_no[1]["key"]]
+            self.assertEqual(head["segments"][-1]["end"], indexed.by_no[3]["end"])
+
     def test_merge_without_target_is_structural_reject_then_untranslated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bundle = self._bundle(Path(directory))

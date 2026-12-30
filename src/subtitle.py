@@ -136,11 +136,13 @@ def build_sentences(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
         sentence_words = [{"text": str(word["text"]), "start": float(word["start"]),
                            "end": float(word["end"])} for word in group]
         text = " ".join(word["text"] for word in sentence_words)
+        speakers = {word.get("speaker") for word in group}
         sentences.append({
             "start": sentence_words[0]["start"],
             "end": sentence_words[-1]["end"],
             "text": text,
             "words": sentence_words,
+            "speaker": speakers.pop() if len(speakers) == 1 else None,  # 섞였으면 모른다.
         })
     return sentences
 
@@ -640,6 +642,9 @@ def stale_line_keys(lines: dict[str, Any], indexed: Indexed) -> set[str]:
         head = (line or {}).get("merged_into")
         if not head:
             continue
+        # 셋 이상 묶이면 앞 구성원을 가리키므로, 번역을 품은 머리까지 거슬러 올라간다.
+        while (lines.get(head) or {}).get("merged_into"):
+            head = lines[head]["merged_into"]
         if key in stale:
             broken.add(head)  # 사라진 구성원 — 머리가 그 내용을 품고 있다.
         else:
@@ -1952,7 +1957,9 @@ def _merge_chain(state: dict[str, Any], indexed: Indexed, item: dict[str, Any]
     current = item
     while True:
         following = indexed.by_no.get(current["no"] + 1)
-        if not following or (lines.get(following["key"]) or {}).get("merged_into") != item["key"]:
+        # `merged_into` 는 바로 앞 문장을 가리킨다. 셋 이상 묶이면 머리가 아닌 앞 구성원의 키다.
+        if not following or (lines.get(following["key"]) or {}).get("merged_into") not in {
+                item["key"], current["key"]}:
             return chain
         chain.append(following)
         current = following
@@ -2104,7 +2111,7 @@ def viewer_payload(bundle: Path, lang: str = "ko") -> dict[str, Any]:
             "no": item["no"], "key": item["key"], "start": item["start"], "end": item["end"],
             "en": item["text"], "words": words_triples, "breaths": item["breaths"],
             "ko": ko, "segments": segments, "state": state_label, "flags": flags,
-            "merged_into": merged_into,
+            "merged_into": merged_into, "speaker": item["speaker"],
         })
 
     terms_out = [{"src": t["src"], "tgt": t["tgt"], "short": t.get("short"),

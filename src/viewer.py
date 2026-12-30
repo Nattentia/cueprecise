@@ -635,6 +635,13 @@ function splitOverflow(text, start, end, capacity) {
           ...splitOverflow(right, cut, end, capacity)];
 }
 
+// 하나씩 세는 숫자(10, 9초, 8…)인가. 짧아도 합치지 않고 말할 때마다 하나씩 띄운다.
+function isCounting(cue, next) {
+  const a = /(\d+)\s*초?[.,!]?$/.exec(cue.lines.join(" "));
+  const b = /^(\d+)\s*초?[.,!]?$/.exec(next.lines.join(" "));
+  return !!a && !!b && Math.abs(a[1] - b[1]) === 1;
+}
+
 // 문장 하나(ko 세그먼트 또는 pending 영어 단어열)에서 화면 큐 목록을 만든다.
 function layoutPieces(pieces, capacity) {
   const cues = [];
@@ -653,7 +660,7 @@ function layoutPieces(pieces, capacity) {
     if (next) {
       const mergedText = cue.lines.join(" ") + " " + next.lines.join(" ");
       const mergedLines = wrapToLines(mergedText.trim(), capacity);
-      if (mergedLines && mergedLines.length <= MAX_LINES) {
+      if (mergedLines && mergedLines.length <= MAX_LINES && !isCounting(cue, next)) {
         next.start = cue.start;
         next.lines = mergedLines;
         cues.splice(i, 1); i--; continue;
@@ -663,6 +670,40 @@ function layoutPieces(pieces, capacity) {
   }
   return cues;
 }
+
+// 문장 사이를 마저 다듬는다. 서로 다른 화자가 짧은 말을 바로 주고받아 하나라도
+// 1.5초를 못 채우면 두 줄로 묶고, 둘째 줄은 그 사람이 말할 때 띄운다(reveal).
+// 짧은 큐는 뒤가 비어 있으면 1.5초까지 남긴다. 화자를 모르면 묶지 않는다.
+const EXCHANGE_MAX = 2, EXCHANGE_GAP = 1.5, REPLY_MIN = 0.8, REVEAL_MIN = 0.4;
+function arrangeCues(cues, capacity) {
+  const length = cue => cue.end - cue.start;
+  const out = [];
+  for (const cue of cues) {
+    const prev = out[out.length - 1];
+    if (prev && prev.solo && cue.solo && prev.speaker && cue.speaker && prev.speaker !== cue.speaker
+        && Math.max(length(prev), length(cue)) <= EXCHANGE_MAX
+        && Math.min(length(prev), length(cue)) < MIN_CUE
+        && cue.start > prev.start && cue.start - prev.end <= EXCHANGE_GAP
+        && [prev, cue].every(c => c.lines.length === 1 && textPx("- " + c.lines[0], capacity) <= capacity.maxPx)) {
+      out[out.length - 1] = {
+        ...prev, solo: false, end: Math.max(prev.end, cue.end), reveal: cue.start,
+        lines: ["- " + prev.lines[0], "- " + cue.lines[0]],
+        en: prev.en && prev.en + " " + (cue.en || ""), enFirst: prev.en,
+      };
+    } else out.push({ ...cue });
+  }
+  out.forEach((cue, i) => {
+    const limit = i + 1 < out.length ? out[i + 1].start - 0.01 : Infinity;
+    const from = cue.reveal || cue.start;
+    cue.end = Math.max(cue.end, Math.min(from + MIN_CUE, limit));
+    if (!cue.reveal) return;
+    // 답을 읽을 시간은 남긴다. 첫 줄과 거의 동시면 함께 띄운다.
+    const at = Math.min(cue.reveal, Math.min(cue.end, limit) - REPLY_MIN);
+    cue.reveal = at - cue.start >= REVEAL_MIN ? at : null;
+  });
+  return out;
+}
+function replyHidden(cue, t) { return !!cue && !!cue.reveal && t < cue.reveal; }
 
 function wordsInRange(words, a, b) {
   return words.filter(w => w[0] < b - 1e-6 && w[1] > a + 1e-6).map(w => w[2]);
@@ -675,7 +716,8 @@ function mergedFollowers(sentence) {
   if (!payload) return result;
   for (let i = sentence.no; i < payload.sentences.length; i++) {
     const next = payload.sentences[i];
-    if (!next || next.merged_into !== sentence.key) break;
+    // 셋 이상 묶이면 merged_into 는 머리가 아니라 바로 앞 문장을 가리킨다.
+    if (!next || ![sentence.key, payload.sentences[i - 1].key].includes(next.merged_into)) break;
     result.push(next);
   }
   return result;
@@ -706,7 +748,7 @@ function sentenceCues(sentence, mode, capacity) {
 
 // ------------------------------------------------------------- 상태
 let payload = null, player = null, blocked = false;
-let displayCues = [], activeCueIndex = -1;
+let displayCues = [], activeCueIndex = -1, activeReplyHidden = false;
 let activeSentenceNo = -1;
 let pollTimer = null;
 let termQueue = []; // 화면에 떠 있는 해설 줄
@@ -717,10 +759,11 @@ function rebuildDisplay() {
   const capacity = lineCapacity();
   displayCues = [];
   for (const sentence of payload.sentences) {
-    for (const cue of sentenceCues(sentence, prefs.mode, capacity)) {
-      displayCues.push({ ...cue, no: sentence.no });
-    }
+    const cues = sentenceCues(sentence, prefs.mode, capacity);
+    const solo = prefs.mode !== "en" && cues.length === 1 && !cues[0].pending && !mergedFollowers(sentence).length;
+    for (const cue of cues) displayCues.push({ ...cue, no: sentence.no, speaker: sentence.speaker, solo });
   }
+  displayCues = arrangeCues(displayCues, capacity);
   activeCueIndex = -1;
 }
 
@@ -734,17 +777,19 @@ function findIndex(list, t, key) {
   return ans;
 }
 
-function renderCue(cue) {
+function renderCue(cue, hideReply) {
   const layer = $("cueLayer");
   if (!cue) { layer.innerHTML = ""; return; }
   const box = document.createElement("div");
   box.className = "cueBox" + (cue.pending ? " pending" : "");
   box.style.fontSize = cueFontPx() + "px";
-  let html = cue.lines.map(line => {
+  // 숨긴 둘째 줄도 자리는 차지한다. 뜰 때 첫 줄이 움직이지 않는다.
+  let html = cue.lines.map((line, i) => {
     const safe = esc(line);
-    return '<span class="cueLine">' + (prefs.terms && prefs.underline ? underlineTerms(safe) : safe) + '</span>';
+    return '<span class="cueLine"' + (hideReply && i ? ' style="visibility:hidden"' : '') + '>' + (prefs.terms && prefs.underline ? underlineTerms(safe) : safe) + '</span>';
   }).join("");
-  if (cue.en) html += '<span class="cueEn">' + esc(cue.en) + '</span>';
+  const en = hideReply ? cue.enFirst : cue.en;
+  if (en) html += '<span class="cueEn">' + esc(en) + '</span>';
   box.innerHTML = html;
   placeCueLayer();
   layer.innerHTML = "";
@@ -882,9 +927,11 @@ function tick() {
     advanceTermQueue(t);
     const idx = findIndex(displayCues, t);
     const cue = (idx >= 0 && t <= displayCues[idx].end + 0.15) ? displayCues[idx] : null;
-    if (idx !== activeCueIndex || !cue) {
+    const hideReply = replyHidden(cue, t);
+    if (idx !== activeCueIndex || !cue || hideReply !== activeReplyHidden) {
       activeCueIndex = cue ? idx : -1;
-      renderCue(cue);
+      activeReplyHidden = hideReply;
+      renderCue(cue, hideReply);
     }
     tryFireTerm(t);
     highlightSentenceAt(t);
