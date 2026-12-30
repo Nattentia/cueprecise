@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -283,6 +285,61 @@ class SubtitleEmbedGateTests(unittest.TestCase):
         block = html[start:end]
         self.assertIn("확장 프로그램", block)
         self.assertIn("CuePrecise MCP", block)
+
+
+@unittest.skipUnless(shutil.which("node"), "node 가 없다")
+class CueLayoutTests(unittest.TestCase):
+    """화면 큐 배치. 페이지의 JS 를 그대로 떼어 node 로 돌린다(글자 폭만 어림한다)."""
+
+    def _run(self, expression: str):
+        html = viewer.PAGE_HTML
+        layout = html[html.index("function wrapToLines("):html.index("function wordsInRange(")]
+        script = ("const MAX_LINES = 2, MIN_CUE = 1.5, cap = { maxPx: 28 };\n"
+                  "function textPx(text) { return text.length; }\n" + layout +
+                  "\nconsole.log(JSON.stringify(" + expression + "));")
+        done = subprocess.run([shutil.which("node"), "-"], input=script, capture_output=True,
+                              text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def _layout(self, *texts: str) -> list:
+        pieces = [{"text": text, "start": i, "end": i + 1} for i, text in enumerate(texts)]
+        return [cue["lines"] for cue in self._run(f"layoutPieces({json.dumps(pieces)}, cap)")]
+
+    def _arrange(self, *cues: tuple) -> list:
+        items = [{"lines": [text], "start": start, "end": end, "speaker": speaker, "solo": True}
+                 for text, start, end, speaker in cues]
+        return self._run(f"arrangeCues({json.dumps(items)}, cap)")
+
+    def test_countdown_shows_one_number_at_a_time(self) -> None:
+        self.assertEqual(self._layout("10초 전, 10", "9초", "8초"), [["10초 전, 10"], ["9초"], ["8초"]])
+        self.assertEqual(self._layout("3", "2", "1"), [["3"], ["2"], ["1"]])
+
+    def test_other_short_pieces_are_still_joined(self) -> None:
+        self.assertEqual(self._layout("네,", "맞습니다"), [["네, 맞습니다"]])
+        self.assertEqual(self._layout("무려", "5"), [["무려 5"]])
+
+    def test_short_exchange_becomes_two_lines_and_reply_waits_for_its_speaker(self) -> None:
+        cues = self._arrange(("구조팀.", 10.0, 10.7, "a"), ("Go입니다.", 11.5, 11.8, "b"),
+                             ("다음 말입니다", 20.0, 23.0, "a"))
+        self.assertEqual([cue["lines"] for cue in cues], [["- 구조팀.", "- Go입니다."], ["다음 말입니다"]])
+        self.assertEqual(cues[0]["reveal"], 11.5)
+        self.assertEqual(cues[0]["end"], 13.0)
+
+    def test_reply_keeps_reading_time_when_the_next_cue_follows(self) -> None:
+        cue = self._arrange(("준비됐나요?", 10.0, 11.0, "a"), ("네.", 11.2, 11.4, "b"),
+                            ("그럼 시작합니다", 11.5, 14.0, "a"))[0]
+        self.assertAlmostEqual(cue["reveal"], 11.49 - 0.8)
+        self.assertLess(cue["end"], 11.5)
+
+    def test_exchange_is_not_joined_without_two_known_speakers_or_when_far_or_long(self) -> None:
+        for first, second in ((("가", 0, 1, "a"), ("나", 1.2, 2, "a")),
+                              (("가", 0, 1, None), ("나", 1.2, 2, "b")),
+                              (("가", 0, 1, "a"), ("나", 3, 4, "b")),
+                              (("가", 0, 1.8, "a"), ("나", 2, 3.9, "b")),
+                              (("가", 0, 4, "a"), ("나", 4.2, 5, "b"))):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(len(self._arrange(first, second)), 2)
 
 
 class PseudoFullscreenFallbackTests(unittest.TestCase):
